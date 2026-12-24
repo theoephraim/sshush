@@ -7,9 +7,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use std::thread::JoinHandle;
 
 use crate::agent::{Agent, Connection};
@@ -19,6 +19,7 @@ use crate::proto::MAX_MESSAGE;
 pub struct Server {
     path: PathBuf,
     stop: Arc<AtomicBool>,
+    active: Arc<(Mutex<usize>, Condvar)>,
     thread: Option<JoinHandle<()>>,
     /// Held (flock) for as long as we serve, so two agents never fight over
     /// one socket path.
@@ -167,7 +168,8 @@ impl Server {
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
-        let active = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let active_loop = active.clone();
         let thread = std::thread::Builder::new()
             .name("sshush-accept".into())
             .spawn(move || {
@@ -176,28 +178,40 @@ impl Server {
                         break;
                     }
                     let Ok(stream) = stream else { continue };
-                    if active.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
-                        active.fetch_sub(1, Ordering::SeqCst);
-                        crate::agent::debug("refusing client: too many connections");
-                        continue; // dropping the stream closes it
+                    {
+                        let mut count = active_loop.0.lock().unwrap();
+                        if *count >= MAX_CLIENTS {
+                            crate::agent::debug("refusing client: too many connections");
+                            continue; // dropping the stream closes it
+                        }
+                        *count += 1;
                     }
                     let agent = agent.clone();
-                    let active = active.clone();
+                    let active_conn = active_loop.clone();
                     let spawned = std::thread::Builder::new().name("sshush-conn".into()).spawn({
-                        let active = active.clone();
+                        let active_conn = active_conn.clone();
                         move || {
                             serve_connection(&agent, stream);
-                            active.fetch_sub(1, Ordering::SeqCst);
+                            let mut count = active_conn.0.lock().unwrap();
+                            *count = count.saturating_sub(1);
+                            if *count == 0 {
+                                active_conn.1.notify_all();
+                            }
                         }
                     });
                     if spawned.is_err() {
-                        active.fetch_sub(1, Ordering::SeqCst);
+                        let mut count = active_conn.0.lock().unwrap();
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            active_conn.1.notify_all();
+                        }
                     }
                 }
             })?;
         Ok(Self {
             path,
             stop,
+            active,
             thread: Some(thread),
             _lock: lock,
         })
@@ -215,6 +229,19 @@ impl Server {
             let _ = t.join();
         }
         let _ = fs::remove_file(&self.path);
+        // Give active connection threads a brief window to finish cleanly;
+        // any still-blocked worker keeps its own Arc<Agent> / FfiPlatform alive
+        // until it exits (destroy_ctx runs on the final Drop).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut count = self.active.0.lock().unwrap();
+        while *count > 0 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+            let (guard, timeout) = self.active.1.wait_timeout(count, remaining).unwrap();
+            count = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
     }
 }
 
