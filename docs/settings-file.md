@@ -98,9 +98,15 @@ removed from the file is put back.
 ```
 
 prints the `hosts` entries for a server, ready to paste. It asks the server
-for its keys (like `ssh-keyscan`), so run it on a network you trust; for big
-services, compare against their published fingerprints (e.g. GitHub's are in
-its docs).
+for its keys (like `ssh-keyscan`), so run it on a network you trust and
+compare the `SHA256:…` fingerprints out of band before approving:
+
+- **GitHub:** [GitHub SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints), or fetch over HTTPS:
+  ```sh
+  curl -s https://api.github.com/meta | jq .ssh_key_fingerprints
+  ```
+- **GitLab.com:** [GitLab.com SSH host key fingerprints](https://docs.gitlab.com/user/gitlab_com/#ssh-host-keys-fingerprints)
+- **Bitbucket:** [Bitbucket SSH host key fingerprints](https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/)
 
 ## Other commands
 

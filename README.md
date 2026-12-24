@@ -10,9 +10,9 @@ or git command) is asking, and you decide what gets remembered.
 - Ed25519 keys (import yours, or 1Password's), hardware-bound Secure Enclave
   keys that can never leave the Mac, and YubiKey PIV keys.
 - Only changes what you tell it to: one `Include` line in `~/.ssh/config` and
-  one `[include]` in `~/.gitconfig`, each pointing at a file SSHush generates
-  for this Mac. Both lines are safe in dotfiles shared with other Macs, and
-  both can be undone from the app.
+  one `[include]` in your global git config, each pointing at a file SSHush
+  generates for this Mac. Both lines are safe in dotfiles shared with other
+  Macs, and both can be undone from the app.
 
 > **Early preview.** SSHush hasn't had a security audit yet. Keep your old key
 > as a fallback until you trust it. Design notes:
@@ -48,18 +48,46 @@ shows up in the menu bar, not the Dock. Then:
 To update, `git pull` and run `scripts/build-app.sh --install` again. Your
 keys and settings stay where they are.
 
-### Signing (why macOS may ask again after updates)
+### Signing & device-key security trade-offs
 
-The build is ad-hoc signed, since there's no Apple Developer ID. Your keys
-don't depend on the signature, but macOS treats each rebuild as a new app, so
-things it remembers per app (like the login item) may need turning on again.
-To avoid that, create a code-signing certificate in Keychain Access
-(Certificate Assistant → Create a Certificate… → type *Code Signing*) and build
-with it:
+The default build is ad-hoc signed (`-`) so anyone can build from source
+without an Apple Developer account. **If you have an Apple Developer signing
+identity (Developer ID / Team ID), use it**—or create a self-signed Code
+Signing certificate in Keychain Access (Certificate Assistant → Create a
+Certificate… → type *Code Signing*) and build with it:
 
 ```bash
+SSHUSH_SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" scripts/build-app.sh --install
+# or a local Keychain certificate:
 SSHUSH_SIGN_IDENTITY="My Code Signing Cert" scripts/build-app.sh --install
 ```
+
+Why signing matters:
+- **Stable macOS permissions:** ad-hoc builds look like a new app on every
+  rebuild, so macOS resets per-app grants (like the login item). A persistent
+  certificate keeps them across rebuilds.
+- **Device-key storage trade-off:** to work with ad-hoc builds (which cannot
+  use macOS's Data Protection Keychain), SSHush stores its Secure Enclave
+  wrapping key blobs (`mlkem768.se` and `p256.se`) as `0600` files in
+  `~/Library/Application Support/SSHush/device/`. Hardware `.userPresence`
+  prevents offline theft and silent background malware from unwrapping your
+  keys, but because these files are not gated by a Keychain code-signing ACL,
+  a same-user process that successfully phishes an interactive Touch ID prompt
+  could still pass them to the Secure Enclave and unwrap stored keys.
+
+### Verifying server host-key fingerprints out of band
+
+When you add a server to a key, SSHush fetches its host keys with
+`ssh-keyscan` and cross-checks them against your `~/.ssh/known_hosts`. On an
+untrusted network—or the first time you connect to a host—compare the
+`SHA256:…` fingerprints out of band before pinning them:
+
+- **GitHub:** [published SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints), or over HTTPS:
+  ```sh
+  curl -s https://api.github.com/meta | jq .ssh_key_fingerprints
+  ```
+- **GitLab.com:** [published SSH host key fingerprints](https://docs.gitlab.com/user/gitlab_com/#ssh-host-keys-fingerprints)
+- **Bitbucket:** [published SSH host key fingerprints](https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/)
 
 ## Changing settings from the command line (or an AI agent)
 
@@ -82,8 +110,8 @@ the file. Point your agent at it: "read ~/.sshush/SETTINGS.md".
 ## Uninstall
 
 1. In **Setup**, click *Stop Using SSHush with SSH* and *Stop Signing Commits
-   with SSHush*. This removes SSHush's lines from `~/.ssh/config` and
-   `~/.gitconfig`.
+   with SSHush*. This removes SSHush's lines from `~/.ssh/config` and your
+   global git config.
 2. Turn off *Open SSHush at login*, quit from the menu bar, and delete
    `/Applications/SSHush.app`.
 3. Optionally delete your data. **Export any keys you want to keep first:**
