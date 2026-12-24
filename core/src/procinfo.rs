@@ -28,6 +28,44 @@ fn ai_agent_label(executable: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
+/// Script runtimes that commonly wrap Node/Python AI coding agent CLIs
+/// (`node /.../claude`, `python3 -m aider`, `bun /.../codex`, …).
+fn is_script_runtime(executable: &str) -> bool {
+    matches!(executable, "node" | "bun" | "deno" | "python" | "python3" | "ruby" | "uv" | "npx")
+        || executable
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Match an AI coding agent either directly by executable name or via a script
+/// runtime's argv (`node /path/to/claude`, `python3 -m aider`, …).
+fn ai_agent_for_process(executable: &str, args: &[String]) -> Option<&'static str> {
+    if let Some(label) = ai_agent_label(executable) {
+        return Some(label);
+    }
+    if !is_script_runtime(executable) {
+        return None;
+    }
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "-m" {
+            if let Some(module) = iter.next() {
+                if let Some(label) = ai_agent_label(module) {
+                    return Some(label);
+                }
+            }
+            return None;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        let leaf = arg.rsplit('/').next().unwrap_or(arg);
+        let stem = leaf.strip_suffix(".js").or_else(|| leaf.strip_suffix(".mjs")).or_else(|| leaf.strip_suffix(".cjs")).unwrap_or(leaf);
+        return ai_agent_label(stem);
+    }
+    None
+}
+
 /// VM and container hosts that relay a guest's agent requests to the Mac's
 /// socket, matched on the executable name of the process that connected.
 fn vm_label(executable: &str) -> Option<&'static str> {
@@ -240,7 +278,12 @@ pub fn caller_info(peer: Peer) -> CallerInfo {
                 }
             }
         }
-        let Some(info) = bsd_info(current) else { break };
+        let Some(info) = bsd_info(current) else {
+            // Never silently truncate the ancestry chain while leaving the
+            // caller looking verified (an AI agent ancestor could be above).
+            unverified.get_or_insert_with(|| format!("couldn't read process info for pid {current}"));
+            break;
+        };
         let name = process_name(current).unwrap_or_else(|| format!("pid {current}"));
         processes.push(ProcessEntry {
             pid: current,
@@ -275,17 +318,17 @@ pub fn caller_info(peer: Peer) -> CallerInfo {
         }
     }
 
-    // "Whole app" identity: the outermost app, else (detached) the top process.
+    // "Whole app" target pid: the outermost app, else (detached) the top
+    // process. `app_key` is intentionally left `None` here — the platform's
+    // code-signing layer fills in a cryptographic `dr:…` identity, so raw
+    // filesystem paths can never be used for whole-app approvals.
     let app = processes
         .iter()
         .rev()
         .find(|p| p.path.as_deref().is_some_and(is_app_executable))
         .or(if detached { processes.last() } else { None });
     let app_pid = app.map(|p| p.pid);
-    let app_key = app.and_then(|p| p.path.as_deref()).map(|path| match path.find(".app/Contents/") {
-        Some(i) => format!("bundle:{}", &path[..i + 4]),
-        None => format!("exe:{path}"),
-    });
+    let app_key: Option<String> = None;
 
     let repo = processes
         .first()
@@ -299,7 +342,8 @@ pub fn caller_info(peer: Peer) -> CallerInfo {
 
     let ai = processes.iter().find_map(|p| {
         let exe = p.path.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or(&p.name);
-        ai_agent_label(exe).map(|label| (label.to_string(), p.pid))
+        ai_agent_for_process(exe, &p.args)
+            .map(|label| (label.to_string(), p.unique_id.unwrap_or(p.pid as u64)))
     });
 
     // Only the peer: a VM host further up the chain (e.g. `limactl` starting
@@ -311,9 +355,9 @@ pub fn caller_info(peer: Peer) -> CallerInfo {
     });
 
     let session_id = match &ai {
-        // Each AI agent process is its own session, separate from the
-        // terminal it runs in.
-        Some((label, ai_pid)) => Some(format!("ai:{label}:{ai_pid}")),
+        // Each AI agent process is its own session, keyed by kernel unique_id
+        // so PID reuse can never collide with an earlier session.
+        Some((label, ai_uid)) => Some(format!("ai:{label}:{ai_uid}")),
         None => {
             let sid = unsafe { libc::getsid(pid) };
             (sid > 1).then(|| format!("sid:{sid}"))
@@ -368,6 +412,12 @@ mod tests {
         assert_eq!(ai_agent_label("Claude Helper"), None);
         assert_eq!(ai_agent_label("Cursor"), None);
         assert_eq!(ai_agent_label("claudette"), None);
+
+        let v = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(ai_agent_for_process("node", &v(&["node", "/opt/homebrew/bin/claude", "--print"])), Some("Claude Code"));
+        assert_eq!(ai_agent_for_process("python3.12", &v(&["python3.12", "-m", "aider"])), Some("Aider"));
+        assert_eq!(ai_agent_for_process("bun", &v(&["bun", "/usr/local/lib/codex.js"])), Some("Codex"));
+        assert_eq!(ai_agent_for_process("node", &v(&["node", "server.js"])), None);
     }
 
     #[test]

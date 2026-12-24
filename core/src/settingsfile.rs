@@ -347,10 +347,33 @@ fn entry_diff(approved: &Entry, proposed: &Entry) -> Vec<String> {
     line_diff(&old.lines().collect::<Vec<_>>(), &new.lines().collect::<Vec<_>>())
 }
 
+/// Upper bound on `~/.sshush/settings.json` to prevent memory exhaustion.
+const MAX_SETTINGS_FILE_BYTES: u64 = 1024 * 1024;
+/// Upper bound on LCS table cells (`n * m`) in `line_diff`. Above this, fall
+/// back to a bounded linear summary diff so a huge proposal can't OOM the agent.
+const MAX_DIFF_CELLS: usize = 250_000;
+const MAX_FALLBACK_DIFF_LINES: usize = 200;
+
 /// A line diff (longest common subsequence), trimmed to the changes with a
 /// few lines of context; skipped runs become `"…"`.
 pub fn line_diff(old: &[&str], new: &[&str]) -> Vec<String> {
     let (n, m) = (old.len(), new.len());
+    if n.saturating_mul(m) > MAX_DIFF_CELLS {
+        let mut out = Vec::new();
+        for line in old.iter().take(MAX_FALLBACK_DIFF_LINES / 2) {
+            out.push(format!("- {line}"));
+        }
+        if old.len() > MAX_FALLBACK_DIFF_LINES / 2 {
+            out.push("…".into());
+        }
+        for line in new.iter().take(MAX_FALLBACK_DIFF_LINES / 2) {
+            out.push(format!("+ {line}"));
+        }
+        if new.len() > MAX_FALLBACK_DIFF_LINES / 2 {
+            out.push("…".into());
+        }
+        return out;
+    }
     // lcs[i][j]: common lines in old[i..] and new[j..].
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
     for i in (0..n).rev() {
@@ -404,16 +427,49 @@ impl Paths {
     }
 
     fn read(&self) -> Option<Result<File, String>> {
-        let raw = match fs::read(&self.file) {
-            Ok(raw) => raw,
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&self.file)
+        {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => return Some(Err(format!("couldn't read {}: {e}", self.file.display()))),
         };
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return Some(Err(format!("{} is not a regular file", self.file.display())));
+        }
+        let mut raw = Vec::new();
+        if let Err(e) = file.take(MAX_SETTINGS_FILE_BYTES + 1).read_to_end(&mut raw) {
+            return Some(Err(format!("couldn't read {}: {e}", self.file.display())));
+        }
+        if raw.len() as u64 > MAX_SETTINGS_FILE_BYTES {
+            return Some(Err(format!("{FILE} is larger than 1 MiB")));
+        }
         Some(serde_json::from_slice(&raw).map_err(|e| format!("{FILE}: {e}")))
     }
 
     fn read_base(&self) -> Option<Vec<Entry>> {
         serde_json::from_slice(&fs::read(&self.base).ok()?).ok()
+    }
+
+    fn docs_up_to_date(&self) -> bool {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&self.docs)
+        else {
+            return false;
+        };
+        if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+            return false;
+        }
+        let mut raw = Vec::new();
+        file.take(DOCS.len() as u64 + 1).read_to_end(&mut raw).is_ok() && raw == DOCS.as_bytes()
     }
 
     /// Bring the file up to date with the approved settings and return
@@ -425,7 +481,7 @@ impl Paths {
         if let Some(parent) = self.file.parent() {
             fs::create_dir_all(parent)?;
         }
-        if fs::read_to_string(&self.docs).ok().as_deref() != Some(DOCS) {
+        if !self.docs_up_to_date() {
             write_atomic(&self.docs, DOCS.as_bytes(), 0o644)?;
         }
         if let Some(file) = &merge.write {

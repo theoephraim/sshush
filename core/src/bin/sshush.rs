@@ -124,7 +124,11 @@ fn ask(extension: &str) -> Result<SettingsStatus, String> {
     stream.write_all(&msg).map_err(not_running)?;
     let mut len = [0u8; 4];
     stream.read_exact(&mut len).map_err(not_running)?;
-    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 || len > sshush_core::proto::MAX_MESSAGE {
+        return Err("SSHush returned a malformed message (length out of range)".into());
+    }
+    let mut reply = vec![0u8; len];
     stream.read_exact(&mut reply).map_err(not_running)?;
     let mut r = Reader::new(&reply);
     let bad = || "SSHush didn't answer (an older version, or not SSHush at that socket?)".to_string();
@@ -268,7 +272,7 @@ fn public_key(which: &str) -> Result<u8, String> {
 
 fn host_keys(input: &str) -> Result<u8, String> {
     let (host, port) = match input.rsplit_once(':') {
-        Some((h, p)) if !h.contains(':') && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, Some(p)),
+        Some((h, p)) if !h.contains(':') && !p.is_empty() && p.parse::<u16>().ok().is_some_and(|n| n > 0) => (h, Some(p)),
         _ => (input, None),
     };
     if sshush_core::sshconfig::host_pattern(input).is_none() {
@@ -279,7 +283,12 @@ fn host_keys(input: &str) -> Result<u8, String> {
     if let Some(port) = port {
         scan.arg("-p").arg(port);
     }
-    let scanned = scan.arg(host).stderr(Stdio::null()).output().map_err(|e| format!("couldn't run ssh-keyscan: {e}"))?;
+    let scanned = scan
+        .arg("--")
+        .arg(host)
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| format!("couldn't run ssh-keyscan: {e}"))?;
     if scanned.stdout.is_empty() {
         return Err(format!("couldn't reach {input}, or it sent no host keys"));
     }
@@ -290,8 +299,14 @@ fn host_keys(input: &str) -> Result<u8, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("couldn't run ssh-keygen: {e}"))?;
-    keygen.stdin.take().unwrap().write_all(&scanned.stdout).map_err(|e| e.to_string())?;
-    let out = keygen.wait_with_output().map_err(|e| e.to_string())?;
+    let mut stdin = keygen.stdin.take().unwrap();
+    let payload = scanned.stdout;
+    let out = std::thread::scope(|s| -> Result<std::process::Output, String> {
+        let writer = s.spawn(move || stdin.write_all(&payload));
+        let out = keygen.wait_with_output().map_err(|e| e.to_string())?;
+        let _ = writer.join();
+        Ok(out)
+    })?;
     let mut fingerprints: Vec<String> = vec![];
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         if let Some(fp) = line.split_whitespace().find(|w| w.starts_with("SHA256:"))
