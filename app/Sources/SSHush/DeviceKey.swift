@@ -2,13 +2,57 @@
 // and never leaving the Secure Enclave. Together they form the age
 // `mlkem768p256tagv2` recipient that every stored SSH key is encrypted to.
 //
+// Security trade-off:
 // The key files hold Secure Enclave–wrapped blobs (CryptoKit
-// `dataRepresentation`); they're useless on any other Mac. No keychain access
-// group is needed, so this works with ad-hoc signing.
+// `dataRepresentation`). They are useless on any other Mac and require live
+// `.userPresence` (Touch ID / Apple Watch / login password) in hardware, so
+// offline theft and silent background malware cannot unwrap stored keys.
+// However, because `dataRepresentation` files are not gated by a Keychain
+// code-signing ACL (so that ad-hoc local builds work without an Apple
+// Developer Team ID), a same-user process that successfully phishes an
+// interactive Touch ID prompt could read these blobs and unwrap stored keys.
+// Users with an Apple Developer signing identity (or a self-signed Code
+// Signing cert) should sign builds with `SSHUSH_SIGN_IDENTITY`.
 
+import Darwin
 import Foundation
 import LocalAuthentication
 import Security
+
+/// Atomically write sensitive data with mode 0600 from creation (never
+/// creating a world-readable window or following symlinks at the temp path).
+func writePrivateFile(_ data: Data, to url: URL) throws {
+    let dir = url.deletingLastPathComponent()
+    let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+    let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+        throw DeviceKeyError.failed("couldn't create \(tmp.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    var ok = false
+    defer {
+        close(fd)
+        if !ok { unlink(tmp.path) }
+    }
+    try data.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var written = 0
+        while written < raw.count {
+            let n = write(fd, base.advanced(by: written), raw.count - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw DeviceKeyError.failed("couldn't write \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+            written += n
+        }
+    }
+    if fsync(fd) != 0 {
+        throw DeviceKeyError.failed("couldn't sync \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    if rename(tmp.path, url.path) != 0 {
+        throw DeviceKeyError.failed("couldn't save \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    ok = true
+}
 
 enum DeviceKeyError: LocalizedError {
     case unsupported(String)
@@ -99,23 +143,40 @@ struct EnclaveDeviceKey: DeviceKey {
         }
         let fm = FileManager.default
         try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Refuse a symlink at the device directory and tighten permissions even
+        // if the directory already existed.
+        var st = stat()
+        guard lstat(dir.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+            throw DeviceKeyError.failed("\(dir.path) isn't a private directory owned by you.")
+        }
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
         let mlKemFile = dir.appendingPathComponent("mlkem768.se")
         let p256File = dir.appendingPathComponent("p256.se")
+        let hasMlKem = fm.fileExists(atPath: mlKemFile.path)
+        let hasP256 = fm.fileExists(atPath: p256File.path)
 
-        if fm.fileExists(atPath: mlKemFile.path), fm.fileExists(atPath: p256File.path) {
+        if hasMlKem && hasP256 {
             return EnclaveDeviceKey(
                 mlKem: try .init(dataRepresentation: Data(contentsOf: mlKemFile)),
                 p256: try .init(dataRepresentation: Data(contentsOf: p256File)),
                 dir: dir)
         }
-        // First run (or a half-created pair): make a fresh pair.
+        // Never silently overwrite a partial device key pair or regenerate a
+        // fresh key when encrypted SSH keys already exist in the store: doing
+        // so would permanently destroy access to existing `.age` key files.
+        let keysDir = dir.deletingLastPathComponent().appendingPathComponent("store/keys")
+        let existingAge = (try? fm.contentsOfDirectory(atPath: keysDir.path))?.contains { $0.hasSuffix(".age") } ?? false
+        if hasMlKem != hasP256 || existingAge {
+            throw DeviceKeyError.failed(
+                "This Mac's device key in \(dir.path) is incomplete or missing while encrypted keys exist. "
+                + "Refusing to overwrite it so your stored keys aren't lost; restore \(mlKemFile.lastPathComponent) "
+                + "and \(p256File.lastPathComponent) from backup, or remove the empty store to start fresh.")
+        }
         let mlKem = try SecureEnclave.MLKEM768.PrivateKey(accessControl: userPresenceAccessControl())
         let p256 = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: userPresenceAccessControl())
-        try mlKem.dataRepresentation.write(to: mlKemFile, options: [.atomic, .completeFileProtection])
-        try p256.dataRepresentation.write(to: p256File, options: [.atomic, .completeFileProtection])
-        for f in [mlKemFile, p256File] {
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: f.path)
-        }
+        try writePrivateFile(mlKem.dataRepresentation, to: mlKemFile)
+        try writePrivateFile(p256.dataRepresentation, to: p256File)
         return EnclaveDeviceKey(mlKem: mlKem, p256: p256, dir: dir)
     }
 

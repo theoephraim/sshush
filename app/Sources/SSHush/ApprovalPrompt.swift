@@ -439,9 +439,14 @@ struct PromptView: View {
     @ViewBuilder
     private func details(_ r: ApprovalRequest) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            if r.destination?.forwarded == true {
+            if r.forwarded == true || r.destination?.forwarded == true {
                 Label("Through a forwarded agent on another machine", systemImage: "arrow.triangle.branch")
                     .font(.callout).foregroundStyle(.orange)
+            }
+            if r.operation.kind == "auth" && r.destination == nil {
+                Label("Server identity couldn't be verified (no session-bind)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let why = r.caller.unverified {
                 Label("Couldn't verify the caller: \(why)", systemImage: "exclamationmark.triangle.fill")
@@ -473,28 +478,29 @@ struct PromptView: View {
                         FieldLabel("Repo")
                         HStack(spacing: 6) {
                             Pill(icon: nil, tint: .purple,
-                                 help: "\(host)/\(repo.name)" + (cwd.map { "\nIn \($0)" } ?? "")) {
+                                 help: "\(sanitizeDisplay(host))/\(sanitizeDisplay(repo.name))"
+                                     + (cwd.map { "\nIn \(sanitizeDisplay($0, maxLength: 400))" } ?? "")) {
                                 HStack(spacing: 4) {
-                                    Text(repo.name).lineLimit(1).truncationMode(.middle)
+                                    Text(sanitizeDisplay(repo.name)).lineLimit(1).truncationMode(.middle)
                                     if let service = repo.service {
-                                        Text(service).foregroundStyle(.secondary)
+                                        Text(sanitizeDisplay(service)).foregroundStyle(.secondary)
                                     }
                                 }
                             }
-                            if let branch = repo.branch { BranchChip(branch: branch) }
+                            if let branch = repo.branch { BranchChip(branch: sanitizeDisplay(branch)) }
                         }
                     }
                 } else if let cwd {
                     GridRow {
                         FieldLabel("Folder")
                         HStack(spacing: 6) {
-                            Pill(icon: nil, tint: .gray, help: cwd) {
-                                Text((cwd as NSString).abbreviatingWithTildeInPath)
+                            Pill(icon: nil, tint: .gray, help: sanitizeDisplay(cwd, maxLength: 400)) {
+                                Text(sanitizeDisplay((cwd as NSString).abbreviatingWithTildeInPath, maxLength: 300))
                                     .lineLimit(1).truncationMode(.head)
                             }
                             // A local-only repository: the folder already
                             // names it, so just add the branch.
-                            if let branch = model.repo?.branch { BranchChip(branch: branch) }
+                            if let branch = model.repo?.branch { BranchChip(branch: sanitizeDisplay(branch)) }
                         }
                     }
                 }
@@ -1004,10 +1010,13 @@ struct CommandPill: View {
     let process: ProcessEntry
 
     var body: some View {
-        Pill(icon: nil, tint: .gray,
-             help: process.commandLine + (process.path.map { "\n\($0)" } ?? "")) {
-            (Text(process.commandName).fontWeight(.semibold)
-             + Text(process.shortArguments.isEmpty ? "" : " " + process.shortArguments))
+        let name = sanitizeDisplay(process.commandName, maxLength: 80)
+        let args = sanitizeDisplay(process.shortArguments, maxLength: 240)
+        let tip = sanitizeDisplay(process.commandLine, maxLength: 400)
+            + (process.path.map { "\n\(sanitizeDisplay($0, maxLength: 300))" } ?? "")
+        Pill(icon: nil, tint: .gray, help: tip) {
+            (Text(name).fontWeight(.semibold)
+             + Text(args.isEmpty ? "" : " " + args))
                 .font(.callout.monospaced())
                 .lineLimit(1).truncationMode(.tail)
         }
@@ -1053,26 +1062,46 @@ struct SignerBadge: View {
     }
 }
 
-/// "Sign in to github.com", "Sign a git commit", …
+/// Strip control characters, newlines, and Unicode bidi overrides from
+/// untrusted wire/process/repo strings before rendering them in prompts.
+func sanitizeDisplay(_ s: String, maxLength: Int = 200) -> String {
+    let cleaned = String(s.unicodeScalars.filter { scalar in
+        let v = scalar.value
+        if v < 0x20 || v == 0x7F { return false }
+        // Unicode Bidi control / isolate / override characters.
+        if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
+            || v == 0x200E || v == 0x200F || v == 0x061C {
+            return false
+        }
+        return true
+    })
+    return cleaned.count > maxLength ? String(cleaned.prefix(maxLength - 1)) + "…" : cleaned
+}
+
 /// "wants to sign in to **github.com** as **git**": the request after the
 /// caller's name, with what it's for in the primary colour.
 func requestText(_ r: ApprovalRequest) -> Text {
     func plain(_ s: String) -> Text { Text(s).foregroundColor(.secondary) }
     func strong(_ s: String) -> Text { Text(s).fontWeight(.semibold).foregroundColor(.primary) }
     let op = r.operation, dest = r.destination
+    let forwarded = r.forwarded == true || dest?.forwarded == true
     var text: Text
     switch op.kind {
     case "auth":
         text = plain("wants to sign in to ")
-            + strong(dest.map { $0.hostName ?? "an unknown server" } ?? "a server")
-        if let user = op.user, !user.isEmpty { text = text + plain(" as ") + strong(user) }
-        if dest?.forwarded == true { text = text + plain(" (forwarded)") }
+            + strong(dest.map { $0.hostName.map { sanitizeDisplay($0) } ?? "an unknown server" } ?? "an unverified server")
+        if let user = op.user.map({ sanitizeDisplay($0, maxLength: 80) }), !user.isEmpty {
+            text = text + plain(" as ") + strong(user)
+        }
+        if forwarded { text = text + plain(" (forwarded)") }
     case "sshsig":
         text = op.namespace == "git"
             ? plain("wants to sign a ") + strong("git commit")
-            : plain("wants to sign ") + strong("data") + plain(" (\(op.namespace ?? "?"))")
+            : plain("wants to sign ") + strong("data") + plain(" (\(sanitizeDisplay(op.namespace ?? "?", maxLength: 80)))")
+        if forwarded { text = text + plain(" (forwarded)") }
     default:
         text = plain("wants to sign ") + strong("something unrecognised")
+        if forwarded { text = text + plain(" (forwarded)") }
     }
     return text.font(.body)
 }
