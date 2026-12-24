@@ -152,5 +152,98 @@
       "session_approved": true
     },
     "expected": {"decision": "ask"}
+  },
+  {
+    "name": "forwarded git commit signing denied when allow_forwarded is false (destination null)",
+    "input": {
+      "policy": {"hosts": [{"name": "github.com", "host_key_fingerprint": "SHA256:gh"}], "allow_git_signing": true, "allow_forwarded": false},
+      "operation": {"kind": "sshsig", "namespace": "git"},
+      "destination": null,
+      "forwarded": true,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "forwarded requests are not allowed for this key"}
+  },
+  {
+    "name": "forwarded unbound auth denied when allow_forwarded is false on unrestricted key",
+    "input": {
+      "policy": {"allow_forwarded": false},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": null,
+      "forwarded": true,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "forwarded requests are not allowed for this key"}
+  },
+  {
+    "name": "forwarded unknown operation denied when allow_forwarded is false",
+    "input": {
+      "policy": {"allow_forwarded": false},
+      "operation": {"kind": "unknown"},
+      "destination": null,
+      "forwarded": true,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "forwarded requests are not allowed for this key"}
+  },
+  {
+    "name": "allow_forwarded still enforces host restrictions",
+    "input": {
+      "policy": {"hosts": [{"name": "github.com", "host_key_fingerprint": "SHA256:gh"}], "allow_forwarded": true},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:evil", "forwarded": true},
+      "forwarded": true,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "this key isn't assigned to this server"}
+  },
+  {
+    "name": "allow_forwarded allows assigned host when approved",
+    "input": {
+      "policy": {"hosts": [{"name": "github.com", "host_key_fingerprint": "SHA256:gh"}], "allow_forwarded": true},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:gh", "forwarded": true},
+      "forwarded": true,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "allow"}
+  },
+  {
+    "name": "unknown operation denied on host-restricted key",
+    "input": {
+      "policy": {"hosts": [{"name": "github.com", "host_key_fingerprint": "SHA256:gh"}]},
+      "operation": {"kind": "unknown"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "this key is restricted to specific hosts"}
+  },
+  {
+    "name": "deny takes precedence over unverified caller",
+    "input": {
+      "policy": {"hosts": [{"name": "github.com", "host_key_fingerprint": "SHA256:gh"}]},
+      "operation": {"kind": "auth", "user": "git"},
+      "destination": {"host_key_fingerprint": "SHA256:evil", "forwarded": false},
+      "caller": {"pid": 1, "session_id": "s", "chain": [], "unverified": "changed"},
+      "session_approved": false
+    },
+    "expected": {"decision": "deny", "reason": "this key isn't assigned to this server"}
+  },
+  {
+    "name": "host-restricted key with git signing disabled denies git sshsig with specific reason",
+    "input": {
+      "policy": {"hosts": [{"name": "github.com", "host_key_fingerprint": "SHA256:gh"}], "allow_git_signing": false},
+      "operation": {"kind": "sshsig", "namespace": "git"},
+      "destination": null,
+      "caller": {"pid": 1, "session_id": "s", "chain": []},
+      "session_approved": true
+    },
+    "expected": {"decision": "deny", "reason": "commit signing is turned off for this key"}
   }
 ]

@@ -23,9 +23,11 @@ use ssh_key::{HashAlg, PrivateKey, PublicKey};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::hardware::{Factor, HardwareKey, KeyBackend};
+use crate::hardware::{Factor, HardwareKey, HardwareKind, KeyBackend};
 use crate::hybrid::{DeviceIdentity, DevicePublicKey};
+use crate::piv;
 use crate::policy::KeyPolicy;
+use crate::settings::SettingsState;
 use crate::store::{ExportRecord, Store, StoreError};
 
 pub const FORMAT: &str = "sshush-transfer-v1";
@@ -158,10 +160,16 @@ pub fn export(
     let mut keys = Vec::with_capacity(ids.len());
     let mut exported = vec![];
     for id in ids {
-        let meta = store.meta(id)?;
+        // Always read verified KeyInfo so an unsigned outside edit in
+        // `<id>.json` can never be exported (and auto-signed on the target Mac).
+        let info = store.info(id)?;
+        let meta = &info.meta;
         let public_key = store.public_key(id)?.to_openssh().map_err(StoreError::from)?;
         let kind = match meta.backend() {
             KeyBackend::Software => {
+                if info.settings == SettingsState::Unapproved {
+                    return Err(StoreError::SettingsSignature.into());
+                }
                 let key = store.unlock(id, identity)?;
                 let pem = key.to_openssh(ssh_key::LineEnding::LF).map_err(StoreError::from)?;
                 exported.push(id.clone());
@@ -184,9 +192,10 @@ pub fn export(
 
     let to: String = recipient.split_whitespace().collect::<String>().chars().take(24).collect();
     for id in exported {
-        let mut meta = store.meta(&id)?;
-        meta.exports.push(ExportRecord { at: now(), format: "another-mac".into(), to: Some(format!("{to}…")) });
-        store.save_meta(&meta)?;
+        store.record_export(
+            &id,
+            ExportRecord { at: now(), format: "another-mac".into(), to: Some(format!("{to}…")) },
+        )?;
     }
     Ok(Zeroizing::new(armored))
 }
@@ -221,6 +230,19 @@ pub fn import(store: &Store, file: &[u8], identity: &DeviceIdentity<'_>) -> Resu
 
     let mut report = ImportReport { from: bundle.from.clone(), keys: vec![] };
     for entry in &bundle.keys {
+        // Validate untrusted transfer entries before touching the store.
+        let name = entry.name.trim();
+        if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err(TransferError::NotATransfer);
+        }
+        if entry.policy.validate_hosts().is_err() {
+            return Err(TransferError::NotATransfer);
+        }
+        if let EntryKind::Piv { hardware } = &entry.kind {
+            if hardware.kind != HardwareKind::Piv || piv::parse_handle(&hardware.handle).is_err() {
+                return Err(TransferError::NotATransfer);
+            }
+        }
         let public = PublicKey::from_openssh(&entry.public_key).map_err(StoreError::from)?;
         let kind = match entry.kind {
             EntryKind::Software { .. } => "software",
@@ -228,7 +250,7 @@ pub fn import(store: &Store, file: &[u8], identity: &DeviceIdentity<'_>) -> Resu
             EntryKind::SecureEnclave { .. } => "secure_enclave",
         };
         let mut item = ImportedKey {
-            name: entry.name.clone(),
+            name: name.to_string(),
             kind,
             outcome: Outcome::Imported,
             key_id: None,
@@ -255,13 +277,13 @@ pub fn import(store: &Store, file: &[u8], identity: &DeviceIdentity<'_>) -> Resu
                 if key.public_key().fingerprint(HashAlg::Sha256) != public.fingerprint(HashAlg::Sha256) {
                     return Err(TransferError::NotATransfer);
                 }
-                let info = store.import_openssh(private_key, None, &entry.name, Some(source.clone()))?;
+                let info = store.import_openssh(private_key, None, name, Some(source.clone()))?;
                 // The key is in hand, so its settings arrive approved.
                 store.save_settings_with(&info.meta.id, &key, &info.meta.name, &entry.policy)?
             }
             EntryKind::Piv { hardware } => {
                 // Approved on this Mac once the YubiKey signs them (in the app).
-                let info = store.add_hardware_public(&entry.name, &public, portable_piv(hardware), None)?;
+                let info = store.add_hardware_public(name, &public, portable_piv(hardware), None)?;
                 store.set_policy(&info.meta.id, entry.policy.clone())?
             }
             EntryKind::SecureEnclave { .. } => unreachable!(),
@@ -314,7 +336,11 @@ mod tests {
         let b = Mac::new();
 
         let soft = a.store.generate("laptop", "me@a").unwrap().meta.id;
-        a.store.set_policy(&soft, github()).unwrap();
+        let soft_key = a.store.unlock(&soft, &a.identity()).unwrap();
+        a.store.save_settings_with(&soft, &soft_key, "laptop", &github()).unwrap();
+        // Simulate an unsigned outside edit on `<id>.json`: export must ignore it
+        // and carry only the signed policy (`github()`).
+        a.store.set_policy(&soft, KeyPolicy { allow_forwarded: true, ..KeyPolicy::default() }).unwrap();
         let soft2 = a.store.generate("second", "me@a").unwrap().meta.id;
 
         let (point, _) = crate::softplatform::SoftPlatform::new(SoftwareDevice::generate(), crate::softplatform::ApproveMode::Deny)
@@ -408,5 +434,49 @@ mod tests {
         let b = Mac::new();
         let spaced = format!("  {}\n", b.recipient());
         assert!(export(&a.store, &own, &ids, &spaced, "A", &a.identity()).is_ok());
+    }
+
+    #[test]
+    fn import_rejects_malicious_hosts_and_forged_hardware_kinds() {
+        let b = Mac::new();
+        let target = b.device.public_key().age_recipient().unwrap();
+        let dummy_pub = b.store.generate("tmp", "").unwrap().public_key;
+
+        // 1. Forged hostname with ssh option injection (`-oProxyCommand=...`).
+        let bad_host = serde_json::json!({
+            "format": FORMAT,
+            "created_at": 0,
+            "from": "Evil",
+            "keys": [{
+                "name": "k",
+                "public_key": dummy_pub,
+                "policy": { "hosts": [{ "name": "-oProxyCommand=id", "host_key_fingerprint": "SHA256:abc" }] },
+                "kind": "secure_enclave",
+                "every_signature": false
+            }]
+        });
+        let armored = age::encrypt_and_armor(&target, &serde_json::to_vec(&bad_host).unwrap()).unwrap();
+        assert!(matches!(import(&b.store, armored.as_bytes(), &b.identity()), Err(TransferError::NotATransfer)));
+
+        // 2. EntryKind::Piv carrying non-PIV HardwareKind.
+        let bad_hw = serde_json::json!({
+            "format": FORMAT,
+            "created_at": 0,
+            "from": "Evil",
+            "keys": [{
+                "name": "k",
+                "public_key": dummy_pub,
+                "policy": {},
+                "kind": "piv",
+                "hardware": {
+                    "kind": "secure_enclave",
+                    "handle": "not-a-piv-handle",
+                    "sealed": false,
+                    "interaction": { "per_unlock": [], "per_signature": [] }
+                }
+            }]
+        });
+        let armored = age::encrypt_and_armor(&target, &serde_json::to_vec(&bad_hw).unwrap()).unwrap();
+        assert!(matches!(import(&b.store, armored.as_bytes(), &b.identity()), Err(TransferError::NotATransfer)));
     }
 }

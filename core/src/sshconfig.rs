@@ -68,21 +68,32 @@ impl Paths {
     }
 }
 
-/// Quote a value for ssh_config if it needs it.
+/// Quote a value for ssh_config if it needs it. Control characters and
+/// embedded quotes are stripped so paths can never break out of a directive.
 fn quote(s: &str) -> String {
-    if s.contains([' ', '\t', '#']) {
-        format!("\"{s}\"")
+    let clean: String = s.chars().filter(|&c| !c.is_control() && c != '"').collect();
+    if clean.contains([' ', '\t', '#']) {
+        format!("\"{clean}\"")
     } else {
-        s.to_string()
+        clean
     }
 }
 
 /// The ssh `Host` pattern for a server name the user entered ("github.com",
 /// "gitlab.example.com:2222"). Returns None for anything that isn't a plain
-/// hostname, so nothing odd can be injected into the config.
+/// hostname (with optional valid port 1–65535), so nothing odd can be injected
+/// into ssh_config or ssh/ssh-keyscan arguments.
 pub fn host_pattern(name: &str) -> Option<String> {
     let host = match name.rsplit_once(':') {
-        Some((h, port)) if !h.contains(':') && port.chars().all(|c| c.is_ascii_digit()) => h,
+        Some((h, port)) if !h.contains(':') => {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            if port.parse::<u16>().ok().is_none_or(|p| p == 0) {
+                return None;
+            }
+            h
+        }
         _ => name,
     };
     let host = host.trim().to_ascii_lowercase();
@@ -196,15 +207,7 @@ pub fn without_include(paths: &Paths, config: &str) -> String {
 // --- File operations -------------------------------------------------------
 
 fn write_atomic(path: &Path, contents: &str, mode: u32) -> io::Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".{}.sshush-tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
-    ));
-    fs::write(&tmp, contents)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::File::open(&tmp)?.sync_all()?;
-    fs::rename(&tmp, path)
+    crate::store::write_atomic(path, contents.as_bytes(), mode)
 }
 
 /// ~/.ssh/config, following a symlink (dotfile managers) so we edit the

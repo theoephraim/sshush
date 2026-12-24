@@ -158,8 +158,11 @@ fn new_id() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Write via a temp file + fsync + rename, so a crash never leaves a
-/// half-written key file.
+/// Strict key-id shape check: ASCII hex only, no path separators or `..`.
+pub fn is_valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A hardware key whose secret (a PIN) is separate from its handle, so it
 /// can be saved or not. Not Secure Enclave keys: their handle *is* the
 /// sealed secret, and dropping it would destroy the key.
@@ -167,19 +170,32 @@ fn has_separate_secret(hw: &HardwareKey) -> bool {
     hw.kind != HardwareKind::SecureEnclave && !hw.handle.is_empty()
 }
 
+/// Write via a randomly-named temp file (`O_CREAT | O_EXCL | O_CLOEXEC`) +
+/// `fsync` + `rename`, so a crash never leaves a half-written file and a
+/// pre-existing symlink at the temp path is never followed.
 pub(crate) fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let tmp = path.with_extension(format!("tmp-{}", new_id()));
-    {
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", new_id()));
+    let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(mode)
+            .custom_flags(libc::O_CLOEXEC)
             .open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -202,8 +218,53 @@ impl Store {
         self.dir.join("keys")
     }
 
-    fn path(&self, id: &str, ext: &str) -> PathBuf {
-        self.keys_dir().join(format!("{id}.{ext}"))
+    fn checked_path(&self, id: &str, ext: &str) -> Result<PathBuf, StoreError> {
+        if !is_valid_id(id) {
+            return Err(StoreError::NotFound(id.into()));
+        }
+        Ok(self.keys_dir().join(format!("{id}.{ext}")))
+    }
+
+    fn load_key(&self, id: &str) -> Result<KeyInfo, StoreError> {
+        let meta_path = self.checked_path(id, "json")?;
+        let raw = fs::read(&meta_path).map_err(|_| StoreError::NotFound(id.into()))?;
+        let mut meta: KeyMeta = serde_json::from_slice(&raw)?;
+        // Bind the filename stem to the id inside the JSON: reject mismatched
+        // or path-traversal ids.
+        if meta.id != id {
+            return Err(StoreError::NotFound(id.into()));
+        }
+        let pub_path = self.checked_path(id, "pub")?;
+        let public_key = fs::read_to_string(&pub_path)?.trim().to_string();
+        let usage = self.usage(id);
+        let settings = match PublicKey::from_openssh(&public_key) {
+            Ok(pk) => {
+                // Always reflect the real public key's fingerprint rather than
+                // trusting the mutable JSON field.
+                meta.fingerprint = pk.fingerprint(HashAlg::Sha256).to_string();
+                settings::state(&pk, &meta.name, &meta.policy, meta.signed.as_ref())
+            }
+            Err(_) => SettingsState::Unapproved,
+        };
+        // Edited outside SSHush: everything uses the approved copy; the
+        // edit is only shown, so the user can see what was ignored.
+        let mut outside_edit = None;
+        if settings == SettingsState::Changed
+            && let Some(signed) = meta.signed.clone()
+        {
+            let name = std::mem::replace(&mut meta.name, signed.name);
+            let policy = std::mem::replace(&mut meta.policy, signed.policy);
+            outside_edit = Some(OutsideEdit { name, policy });
+        }
+        Ok(KeyInfo {
+            settings,
+            outside_edit,
+            exportable: meta.exportable(),
+            meta,
+            public_key,
+            public_key_path: pub_path.to_string_lossy().into_owned(),
+            usage,
+        })
     }
 
     pub fn list(&self) -> Result<Vec<KeyInfo>, StoreError> {
@@ -213,52 +274,54 @@ impl Store {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let meta: KeyMeta = serde_json::from_slice(&fs::read(&path)?)?;
-            let pub_path = self.path(&meta.id, "pub");
-            let public_key = fs::read_to_string(&pub_path)?.trim().to_string();
-            let usage = self.usage(&meta.id);
-            let mut meta = meta;
-            let settings = match PublicKey::from_openssh(&public_key) {
-                Ok(pk) => settings::state(&pk, &meta.name, &meta.policy, meta.signed.as_ref()),
-                Err(_) => SettingsState::Unapproved,
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
             };
-            // Edited outside SSHush: everything uses the approved copy; the
-            // edit is only shown, so the user can see what was ignored.
-            let mut outside_edit = None;
-            if settings == SettingsState::Changed
-                && let Some(signed) = meta.signed.clone()
-            {
-                let name = std::mem::replace(&mut meta.name, signed.name);
-                let policy = std::mem::replace(&mut meta.policy, signed.policy);
-                outside_edit = Some(OutsideEdit { name, policy });
+            if !is_valid_id(stem) {
+                crate::agent::debug(&format!("ignoring key file with invalid id: {}", path.display()));
+                continue;
             }
-            out.push(KeyInfo {
-                settings,
-                outside_edit,
-                exportable: meta.exportable(),
-                meta,
-                public_key,
-                public_key_path: pub_path.to_string_lossy().into_owned(),
-                usage,
-            });
+            // A single corrupt/incomplete key file must not brick all other keys.
+            match self.load_key(stem) {
+                Ok(info) => out.push(info),
+                Err(e) => crate::agent::debug(&format!("skipping unreadable key {stem}: {e}")),
+            }
         }
         out.sort_by(|a, b| a.meta.created_at.cmp(&b.meta.created_at));
         Ok(out)
     }
 
+    /// Load one key with verified settings (outside edits are substituted with
+    /// the key's signed settings, matching [`Self::list`]).
+    pub fn info(&self, id: &str) -> Result<KeyInfo, StoreError> {
+        self.load_key(id)
+    }
+
     pub fn public_key(&self, id: &str) -> Result<PublicKey, StoreError> {
-        let s = fs::read_to_string(self.path(id, "pub")).map_err(|_| StoreError::NotFound(id.into()))?;
+        let s = fs::read_to_string(self.checked_path(id, "pub")?).map_err(|_| StoreError::NotFound(id.into()))?;
         Ok(PublicKey::from_openssh(s.trim())?)
     }
 
     pub fn meta(&self, id: &str) -> Result<KeyMeta, StoreError> {
-        let raw = fs::read(self.path(id, "json")).map_err(|_| StoreError::NotFound(id.into()))?;
-        Ok(serde_json::from_slice(&raw)?)
+        let raw = fs::read(self.checked_path(id, "json")?).map_err(|_| StoreError::NotFound(id.into()))?;
+        let meta: KeyMeta = serde_json::from_slice(&raw)?;
+        if meta.id != id {
+            return Err(StoreError::NotFound(id.into()));
+        }
+        Ok(meta)
     }
 
     pub fn save_meta(&self, meta: &KeyMeta) -> Result<(), StoreError> {
-        write_atomic(&self.path(&meta.id, "json"), &serde_json::to_vec_pretty(meta)?, 0o600)?;
+        write_atomic(&self.checked_path(&meta.id, "json")?, &serde_json::to_vec_pretty(meta)?, 0o600)?;
         Ok(())
+    }
+
+    /// Append an export record to a key's metadata without disturbing its
+    /// signed settings.
+    pub fn record_export(&self, id: &str, record: ExportRecord) -> Result<(), StoreError> {
+        let mut meta = self.meta(id)?;
+        meta.exports.push(record);
+        self.save_meta(&meta)
     }
 
     /// Import an OpenSSH private key. The plaintext only exists in memory and
@@ -342,7 +405,7 @@ impl Store {
             // has it do that right after (`Agent::sign_settings`).
             signed: None,
         };
-        write_atomic(&self.path(&id, "pub"), format!("{}\n", public.to_openssh()?).as_bytes(), 0o644)?;
+        write_atomic(&self.checked_path(&id, "pub")?, format!("{}\n", public.to_openssh()?).as_bytes(), 0o644)?;
         self.save_meta(&meta)?;
         self.info(&id)
     }
@@ -405,10 +468,6 @@ impl Store {
         Ok(self.list()?.into_iter().find(|k| k.meta.fingerprint == fingerprint).map(|k| k.meta.name))
     }
 
-    fn info(&self, id: &str) -> Result<KeyInfo, StoreError> {
-        self.list()?.into_iter().find(|k| k.meta.id == id).ok_or_else(|| StoreError::NotFound(id.into()))
-    }
-
     fn add(&self, key: PrivateKey, name: &str, imported_from: Option<String>) -> Result<KeyInfo, StoreError> {
         let (id, name, fingerprint) = self.new_entry(key.public_key(), name)?;
 
@@ -431,25 +490,32 @@ impl Store {
             hardware: None,
             signed: Some(signed),
         };
-        write_atomic(&self.path(&id, "age"), &encrypted, 0o600)?;
-        write_atomic(&self.path(&id, "pub"), format!("{}\n", key.public_key().to_openssh()?).as_bytes(), 0o644)?;
+        write_atomic(&self.checked_path(&id, "age")?, &encrypted, 0o600)?;
+        write_atomic(&self.checked_path(&id, "pub")?, format!("{}\n", key.public_key().to_openssh()?).as_bytes(), 0o644)?;
         self.save_meta(&meta)?;
         self.info(&id)
     }
 
-    /// Decrypt a key through the device identity (Touch ID on macOS).
+    /// Decrypt a key through the device identity (Touch ID on macOS) and verify
+    /// that the decrypted private key cryptographically matches `<id>.pub`.
     pub fn unlock(&self, id: &str, identity: &DeviceIdentity<'_>) -> Result<PrivateKey, StoreError> {
-        if let KeyBackend::Hardware(hw) = self.meta(id)?.backend() {
+        let info = self.info(id)?;
+        if let KeyBackend::Hardware(hw) = info.meta.backend() {
             return Err(StoreError::NotExportable(hw.kind.label()));
         }
+        let expected = PublicKey::from_openssh(&info.public_key)?;
         let plaintext = self.decrypt(id, identity)?;
         let pem = std::str::from_utf8(&plaintext).map_err(|_| StoreError::Decrypt)?;
-        Ok(PrivateKey::from_openssh(pem)?)
+        let key = PrivateKey::from_openssh(pem)?;
+        if key.public_key().key_data() != expected.key_data() {
+            return Err(StoreError::Decrypt);
+        }
+        Ok(key)
     }
 
     fn seal(&self, id: &str, secret: &str) -> Result<(), StoreError> {
         let encrypted = hybrid::encrypt_to_device(&self.device, secret.as_bytes()).map_err(StoreError::Encrypt)?;
-        Ok(write_atomic(&self.path(id, "age"), &encrypted, 0o600)?)
+        Ok(write_atomic(&self.checked_path(id, "age")?, &encrypted, 0o600)?)
     }
 
     /// Save a YubiKey key's PIN: replace the sealed one (changed or
@@ -487,7 +553,7 @@ impl Store {
             }
         }
         self.save_meta(&meta)?;
-        let age = self.path(id, "age");
+        let age = self.checked_path(id, "age")?;
         if age.exists() {
             fs::remove_file(age)?;
         }
@@ -507,7 +573,7 @@ impl Store {
     /// The decrypted `<id>.age`: an OpenSSH key, or a hardware key's sealed
     /// secret. For the agent only; never exposed through the FFI.
     pub(crate) fn decrypt(&self, id: &str, identity: &DeviceIdentity<'_>) -> Result<Zeroizing<Vec<u8>>, StoreError> {
-        let encrypted = fs::read(self.path(id, "age")).map_err(|_| StoreError::NotFound(id.into()))?;
+        let encrypted = fs::read(self.checked_path(id, "age")?).map_err(|_| StoreError::NotFound(id.into()))?;
         Ok(Zeroizing::new(age::decrypt(identity, &encrypted).map_err(|_| StoreError::Decrypt)?))
     }
 
@@ -525,19 +591,21 @@ impl Store {
         let key = self.unlock(id, identity)?;
         let encrypted = key.encrypt(&mut rand_core::UnwrapErr(getrandom::SysRng), passphrase)?;
         let pem = encrypted.to_openssh(LineEnding::LF)?;
-        let mut meta = self.meta(id)?;
-        meta.exports.push(ExportRecord {
-            at: now(),
-            format: "openssh-passphrase".into(),
-            to: None,
-        });
-        self.save_meta(&meta)?;
+        self.record_export(
+            id,
+            ExportRecord {
+                at: now(),
+                format: "openssh-passphrase".into(),
+                to: None,
+            },
+        )?;
         Ok(pem)
     }
 
     pub fn usage(&self, id: &str) -> Usage {
-        fs::read(self.path(id, "usage"))
+        self.checked_path(id, "usage")
             .ok()
+            .and_then(|p| fs::read(p).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
@@ -545,6 +613,7 @@ impl Store {
     /// Note a successful signature. `host` is the assigned server it was for, if any.
     pub fn record_use(&self, id: &str, host: Option<&str>, git_signing: bool) -> Result<(), StoreError> {
         let _guard = self.usage_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let usage_path = self.checked_path(id, "usage")?;
         let mut usage = self.usage(id);
         let t = now();
         usage.last_used = Some(t);
@@ -554,13 +623,13 @@ impl Store {
         if git_signing {
             usage.git_signing = Some(t);
         }
-        write_atomic(&self.path(id, "usage"), &serde_json::to_vec(&usage)?, 0o600)?;
+        write_atomic(&usage_path, &serde_json::to_vec(&usage)?, 0o600)?;
         Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<(), StoreError> {
         for ext in ["age", "pub", "json", "usage"] {
-            let p = self.path(id, ext);
+            let p = self.checked_path(id, ext)?;
             if p.exists() {
                 fs::remove_file(p)?;
             }
@@ -759,5 +828,39 @@ mod tests {
         let pem = sample_key(None);
         store.import_openssh(&pem, None, "a", None).unwrap();
         assert!(matches!(store.import_openssh(&pem, None, "b", None), Err(StoreError::Duplicate(_))));
+    }
+
+    #[test]
+    fn rejects_path_traversal_ids_and_skips_corrupt_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), SoftwareDevice::generate().public_key()).unwrap();
+        let valid = store.generate("good", "").unwrap();
+
+        // Path-traversal and non-hex ids must be rejected before path joins.
+        for bad in ["", "../escape", "a/b", "not-hex!", ".."] {
+            assert!(!is_valid_id(bad));
+            assert!(matches!(store.info(bad), Err(StoreError::NotFound(_))));
+            assert!(matches!(store.delete(bad), Err(StoreError::NotFound(_))));
+        }
+
+        // A corrupt key json and a mismatched-id json must not brick `list()`.
+        let keys_dir = dir.path().join("keys");
+        fs::write(keys_dir.join("deadbeef00000001.json"), b"{not json").unwrap();
+        fs::write(
+            keys_dir.join("deadbeef00000002.json"),
+            serde_json::json!({
+                "id": "../../outside",
+                "name": "evil",
+                "algorithm": "ssh-ed25519",
+                "fingerprint": "SHA256:x",
+                "comment": "",
+                "created_at": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].meta.id, valid.meta.id);
     }
 }
