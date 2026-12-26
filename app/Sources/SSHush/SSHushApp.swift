@@ -255,13 +255,16 @@ struct KeysPane: View {
                         Label("No keys yet", systemImage: "key.horizontal")
                     } description: {
                         Text("Create a new SSH key, or import one you already use (for example ~/.ssh/id_ed25519). Keys are kept encrypted to this Mac's Secure Enclave and only unlock with Touch ID, or can be made inside the Secure Enclave so they can never leave this Mac.")
+                            .frame(maxWidth: 340)
                     } actions: {
-                        Button("Create a New Key…") { newKey() }
-                            .buttonStyle(.borderedProminent)
-                        Button("Import Existing Key…") { importKey() }
-                        Button("Import from 1Password…") { importFrom1Password() }
-                        Button("Use a Key on a YubiKey…") { addYubiKey() }
-                        Button("Import from Another Mac…") { model.importFromAnotherMac() }
+                        VStack(spacing: 8) {
+                            Button("Create a New Key…") { newKey() }
+                                .buttonStyle(.borderedProminent)
+                            Button("Import Existing Key…") { importKey() }
+                            Button("Import from 1Password…") { importFrom1Password() }
+                            Button("Use a Key on a YubiKey…") { addYubiKey() }
+                            Button("Import from Another Mac…") { model.importFromAnotherMac() }
+                        }
                     }
                 } else {
                     ContentUnavailableView("Select a key", systemImage: "key.horizontal")
