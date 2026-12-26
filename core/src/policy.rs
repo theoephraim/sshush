@@ -2,12 +2,15 @@
 //! vectors (`tests/policy_vectors.json`) that every platform shares.
 //!
 //! Milestone 0 rules, in order:
-//! 1. Forwarded requests are denied unless the key allows forwarding.
+//! 1. Forwarded requests are denied unless the key allows forwarding (for every
+//!    operation, whether or not a specific destination was bound).
 //! 2. If the key is assigned to specific hosts, a login must come with a
-//!    verified `session-bind` for one of them; anything else is denied.
+//!    verified `session-bind` for one of them; anything else (except git commit
+//!    signing when enabled) is denied.
 //! 3. If the caller's session already approved this key, allow (never for
-//!    callers inside a VM or container, or AI agents set to ask every time).
-//! 4. Otherwise ask (unless the key is set to never ask).
+//!    unverified callers, callers inside a VM or container, or AI agents set to
+//!    ask every time).
+//! 4. Otherwise ask.
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +48,23 @@ impl Default for KeyPolicy {
     }
 }
 
+impl KeyPolicy {
+    /// Strict taint check for host entries before persisting or passing host
+    /// names to `ssh` / `ssh_config`.
+    pub fn validate_hosts(&self) -> Result<(), String> {
+        for h in &self.hosts {
+            if crate::sshconfig::host_pattern(&h.name).is_none() {
+                return Err(format!("invalid server hostname {:?}", h.name));
+            }
+            let fp = h.host_key_fingerprint.trim();
+            if !fp.starts_with("SHA256:") || fp.len() <= "SHA256:".len() || fp.chars().any(char::is_whitespace) {
+                return Err(format!("invalid host key fingerprint {:?}", h.host_key_fingerprint));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "decision", content = "reason", rename_all = "snake_case")]
 pub enum Decision {
@@ -58,6 +78,10 @@ pub struct PolicyInput {
     pub policy: KeyPolicy,
     pub operation: Operation,
     pub destination: Option<DestinationInput>,
+    /// True whenever the agent connection has any forwarded `session-bind`,
+    /// independent of whether `destination` matched a specific hop.
+    #[serde(default)]
+    pub forwarded: bool,
     pub caller: CallerInfo,
     pub session_approved: bool,
 }
@@ -80,10 +104,9 @@ impl From<&Destination> for DestinationInput {
 pub fn decide(input: &PolicyInput) -> Decision {
     let p = &input.policy;
 
-    if let Some(d) = &input.destination {
-        if d.forwarded && !p.allow_forwarded {
-            return Decision::Deny("forwarded requests are not allowed for this key".into());
-        }
+    let is_forwarded = input.forwarded || input.destination.as_ref().is_some_and(|d| d.forwarded);
+    if is_forwarded && !p.allow_forwarded {
+        return Decision::Deny("forwarded requests are not allowed for this key".into());
     }
 
     match &input.operation {

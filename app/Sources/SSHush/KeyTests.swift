@@ -14,10 +14,21 @@ enum KeyTests {
     /// Signs in to `server` with `key` through SSHush's agent and reports
     /// what the server said. Shows the normal Touch ID approval.
     static func testServer(_ server: String, key: KeyInfo) -> TestResult {
-        let (host, port) = splitHostPort(server)
+        guard let (host, port) = HostKeys.parseHostPort(server) else {
+            return TestResult(outcome: .failure, summary: "“\(server)” isn't a valid hostname.")
+        }
         // Git hosts want the "git" user; others use whatever ssh config says.
         let gitHost = ["github", "gitlab", "bitbucket", "codeberg", "sr.ht"].contains { host.contains($0) }
         let target = gitHost ? "git@\(host)" : host
+
+        // Honor ~/.ssh/known_hosts (so mismatches still fail), while directing
+        // any accept-new write to a throwaway temp file so Test never mutates
+        // the user's real known_hosts file.
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sshush-kh-\(UUID().uuidString)")
+        let tmpKnownHosts = tmpDir.appendingPathComponent("known_hosts")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         var args = [
             "-T",
@@ -30,12 +41,13 @@ enum KeyTests {
             "-o", "IdentitiesOnly=yes",
             "-o", "IdentityFile=\"\(key.publicKeyPath)\"",
             "-o", "AddKeysToAgent=no",
-            // We pinned this server's host keys when it was added; SSHush
-            // checks them at sign-in, so accept-new is safe here.
+            // Check both the throwaway file and ~/.ssh/known_hosts; OpenSSH
+            // writes new host keys only to the first listed file.
+            "-o", "UserKnownHostsFile=\"\(tmpKnownHosts.path)\" ~/.ssh/known_hosts",
             "-o", "StrictHostKeyChecking=accept-new",
         ]
         if let port { args += ["-p", port] }
-        args.append(target)
+        args += ["--", target]
 
         let (status, output) = run("/usr/bin/ssh", args)
         let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -73,7 +85,7 @@ enum KeyTests {
     static func usesSSHush(host: String, port: String?) -> String {
         var args = ["-G"]
         if let port { args += ["-p", port] }
-        args.append(host)
+        args += ["--", host]
         let (_, out) = run("/usr/bin/ssh", args)
         let agent = out.split(separator: "\n")
             .first { $0.hasPrefix("identityagent ") }
@@ -117,12 +129,6 @@ enum KeyTests {
             ? TestResult(outcome: .success, summary: "Made and verified a git signature with this key.")
             : TestResult(outcome: .failure, summary: "The signature didn't verify.",
                          details: [verifyOut.trimmingCharacters(in: .whitespacesAndNewlines)])
-    }
-
-    static func splitHostPort(_ server: String) -> (String, String?) {
-        let parts = server.split(separator: ":")
-        if parts.count == 2, parts[1].allSatisfy(\.isNumber) { return (String(parts[0]), String(parts[1])) }
-        return (server, nil)
     }
 
     private static func run(_ path: String, _ args: [String], env: [String: String] = [:], stdin: URL? = nil) -> (Int32, String) {

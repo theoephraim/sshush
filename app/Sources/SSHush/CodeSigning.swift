@@ -77,7 +77,10 @@ enum CodeSigning {
     }
 
     /// Fill in signing details, and attribute the request to the outermost
-    /// GUI app in the chain (Terminal, VS Code, …).
+    /// GUI app in the chain (Terminal, VS Code, …). Never falls back to a
+    /// path-based `appKey`: whole-app approvals require a valid code-signing
+    /// designated requirement (`dr:…`, which includes `cdhash` for ad-hoc
+    /// signed binaries).
     static func enrich(_ base: CallerInfo) -> CallerInfo {
         var info = base
         for i in info.processes.indices {
@@ -88,22 +91,48 @@ enum CodeSigning {
                 info.processes[i].teamId = s.teamId
                 info.processes[i].bundleId = s.identifier
                 info.processes[i].requirement = s.requirement
+                if isPeer && s.signer == "invalid" && info.unverified == nil {
+                    info.unverified = "the calling process has an invalid code signature"
+                }
             } else if isPeer && info.auditToken != nil && info.unverified == nil {
                 // The connecting process is gone or has exec'd since.
                 info.unverified = "the process that connected has exited or changed"
             }
         }
-        // "Whole app" approvals match on the app's code-signing requirement
-        // (who signed it, and its identifier), so a look-alike can't match.
-        if let pid = info.appPid, let app = info.processes.first(where: { $0.pid == pid }),
-           let requirement = app.requirement, app.signer != "unsigned", app.signer != "invalid" {
-            info.appKey = "dr:" + requirement
+        // Only trust repo attribution from a validly signed peer (prevents an
+        // unsigned `/tmp/ssh` binary from spoofing argv to inherit `this_repo`).
+        if let peer = info.processes.first,
+           peer.signer == nil || peer.signer == "unsigned" || peer.signer == "invalid" {
+            info.repo = nil
         }
-        if let app = info.processes.last(where: { NSRunningApplication(processIdentifier: $0.pid)?.bundleURL != nil }),
-           let running = NSRunningApplication(processIdentifier: app.pid) {
+
+        // Resolve the responsible app once so `appName`, `bundleId`, `teamId`,
+        // `appPid`, and `appKey` always describe the exact same process.
+        let guiApp = info.processes.last { NSRunningApplication(processIdentifier: $0.pid)?.bundleURL != nil }
+        let app = guiApp
+            ?? info.appPid.flatMap { pid in info.processes.first { $0.pid == pid } }
+            ?? (info.detached ? info.processes.last : nil)
+
+        info.appPid = app?.pid
+        if let app, let running = NSRunningApplication(processIdentifier: app.pid), running.bundleURL != nil {
             info.appName = running.localizedName ?? info.appName
             info.bundleId = running.bundleIdentifier
             info.teamId = app.signer == "apple" ? "Apple" : app.teamId
+        }
+
+        if let app, app.signer == "invalid" {
+            if info.unverified == nil {
+                info.unverified = "the responsible app has an invalid code signature"
+            }
+            info.appKey = nil
+        } else if let app,
+                  let signer = app.signer, signer != "unsigned", signer != "invalid",
+                  let requirement = app.requirement, !requirement.isEmpty {
+            // Cryptographic code identity (designated requirement / cdhash).
+            info.appKey = "dr:" + requirement
+        } else {
+            // Unsigned or uncheckable process: never allow path-based appKey.
+            info.appKey = nil
         }
         return info
     }

@@ -28,6 +28,10 @@ pub enum Operation {
         /// signed data. Must match the `session-bind` host key.
         #[serde(skip, default)]
         hostbound_key: Option<Vec<u8>>,
+        /// The public key blob inside `SSH_MSG_USERAUTH_REQUEST`. Must match
+        /// the signing key requested in `SSH_AGENTC_SIGN_REQUEST`.
+        #[serde(skip, default)]
+        public_key: Option<Vec<u8>>,
     },
     /// Signing data with `ssh-keygen -Y sign` (git commits use namespace "git").
     Sshsig { namespace: String },
@@ -45,20 +49,33 @@ fn parse_sshsig(data: &[u8]) -> Option<Operation> {
     let rest = data.strip_prefix(SSHSIG_MAGIC)?;
     let mut r = Reader::new(rest);
     let namespace = String::from_utf8(r.string().ok()?.to_vec()).ok()?;
-    let _reserved = r.string().ok()?;
-    let _hash_alg = r.string().ok()?;
-    let _hash = r.string().ok()?;
-    r.is_empty().then_some(Operation::Sshsig { namespace })
+    let reserved = r.string().ok()?;
+    let hash_alg = r.string().ok()?;
+    let hash = r.string().ok()?;
+    // Enforce OpenSSH PROTOCOL.sshsig invariants: non-empty namespace, empty
+    // reserved field, and a recognized hash algorithm with matching digest size.
+    let valid_hash = match hash_alg {
+        b"sha256" => hash.len() == 32,
+        b"sha512" => hash.len() == 64,
+        _ => false,
+    };
+    if namespace.is_empty() || !reserved.is_empty() || !valid_hash || !r.is_empty() {
+        return None;
+    }
+    Some(Operation::Sshsig { namespace })
 }
 
 fn parse_auth(data: &[u8]) -> Option<Operation> {
     let mut r = Reader::new(data);
     let session_id = r.string().ok()?.to_vec();
-    if r.u8().ok()? != SSH_MSG_USERAUTH_REQUEST {
+    if session_id.is_empty() || r.u8().ok()? != SSH_MSG_USERAUTH_REQUEST {
         return None;
     }
     let user = String::from_utf8(r.string().ok()?.to_vec()).ok()?;
-    let _service = r.string().ok()?;
+    // RFC 4252 §7: SSH userauth is always for the "ssh-connection" service.
+    if r.string().ok()? != b"ssh-connection" {
+        return None;
+    }
     let hostbound = match r.string().ok()? {
         b"publickey" => false,
         b"publickey-hostbound-v00@openssh.com" => true,
@@ -68,9 +85,14 @@ fn parse_auth(data: &[u8]) -> Option<Operation> {
         return None;
     }
     let _alg = r.string().ok()?;
-    let _key = r.string().ok()?;
+    let public_key = r.string().ok()?.to_vec();
     let hostbound_key = if hostbound { Some(r.string().ok()?.to_vec()) } else { None };
-    r.is_empty().then_some(Operation::Auth { user, session_id, hostbound_key })
+    r.is_empty().then_some(Operation::Auth {
+        user,
+        session_id,
+        hostbound_key,
+        public_key: Some(public_key),
+    })
 }
 
 #[cfg(test)]
@@ -101,7 +123,12 @@ mod tests {
             .string(b"keyblob");
         assert_eq!(
             classify(&w.into_inner()),
-            Operation::Auth { user: "git".into(), session_id: vec![1, 2, 3], hostbound_key: None }
+            Operation::Auth {
+                user: "git".into(),
+                session_id: vec![1, 2, 3],
+                hostbound_key: None,
+                public_key: Some(b"keyblob".to_vec()),
+            }
         );
     }
 
@@ -119,8 +146,37 @@ mod tests {
             .string(b"hostkeyblob");
         assert_eq!(
             classify(&w.into_inner()),
-            Operation::Auth { user: "git".into(), session_id: vec![9], hostbound_key: Some(b"hostkeyblob".to_vec()) }
+            Operation::Auth {
+                user: "git".into(),
+                session_id: vec![9],
+                hostbound_key: Some(b"hostkeyblob".to_vec()),
+                public_key: Some(b"keyblob".to_vec()),
+            }
         );
+    }
+
+    #[test]
+    fn rejects_malformed_sshsig_and_non_connection_auth() {
+        // Non-empty reserved or bad hash length isn't valid SSHSIG.
+        let mut w = Writer::new();
+        w.raw(b"SSHSIG").string(b"git").string(b"extra").string(b"sha512").string(&[0u8; 64]);
+        assert_eq!(classify(&w.into_inner()), Operation::Unknown);
+
+        let mut w = Writer::new();
+        w.raw(b"SSHSIG").string(b"git").string(b"").string(b"sha512").string(&[0u8; 10]);
+        assert_eq!(classify(&w.into_inner()), Operation::Unknown);
+
+        // Non-ssh-connection service isn't classified as Auth.
+        let mut w = Writer::new();
+        w.string(&[1])
+            .u8(50)
+            .string(b"git")
+            .string(b"other-service")
+            .string(b"publickey")
+            .u8(1)
+            .string(b"ssh-ed25519")
+            .string(b"keyblob");
+        assert_eq!(classify(&w.into_inner()), Operation::Unknown);
     }
 
     #[test]

@@ -149,6 +149,9 @@ impl Identity for DeviceIdentity<'_> {
 impl DeviceIdentity<'_> {
     fn open(&self, enc: &[u8], body: &[u8]) -> Result<FileKey, DecryptError> {
         let (ct_pq, ct_t) = enc.split_at(MLKEM768_CT_LEN);
+        // Validate the ephemeral P-256 point before asking the platform /
+        // Secure Enclave to prompt for user presence.
+        p256::PublicKey::from_sec1_bytes(ct_t).map_err(|_| DecryptError::DecryptionFailed)?;
         let secrets = self
             .decapsulator
             .decapsulate(ct_pq, ct_t, &self.reason)
@@ -172,11 +175,12 @@ impl DeviceIdentity<'_> {
                 .decrypt(&Nonce::from(nonce), body)
                 .map_err(|_| DecryptError::DecryptionFailed)?,
         );
-        let file_key: [u8; 16] = plaintext
-            .as_slice()
-            .try_into()
-            .map_err(|_| DecryptError::DecryptionFailed)?;
-        Ok(FileKey::new(Box::new(file_key)))
+        if plaintext.len() != 16 {
+            return Err(DecryptError::DecryptionFailed);
+        }
+        let mut file_key = Box::new([0u8; 16]);
+        file_key.copy_from_slice(&plaintext);
+        Ok(FileKey::new(file_key))
     }
 }
 
@@ -245,13 +249,13 @@ pub mod software {
 
     impl SoftwareDevice {
         pub fn generate() -> Self {
-            let mut seed = [0u8; 64];
-            getrandom::fill(&mut seed).expect("system RNG");
-            let ml_kem = DecapsulationKey768::from_seed(Seed::from(seed));
+            let mut seed = Zeroizing::new([0u8; 64]);
+            getrandom::fill(seed.as_mut()).expect("system RNG");
+            let ml_kem = DecapsulationKey768::from_seed(Seed::from(*seed));
             let p256 = loop {
-                let mut sk = [0u8; 32];
-                getrandom::fill(&mut sk).expect("system RNG");
-                if let Ok(k) = p256::SecretKey::from_slice(&sk) {
+                let mut sk = Zeroizing::new([0u8; 32]);
+                getrandom::fill(sk.as_mut()).expect("system RNG");
+                if let Ok(k) = p256::SecretKey::from_slice(sk.as_ref()) {
                     break k;
                 }
             };

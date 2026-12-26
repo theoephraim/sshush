@@ -1,7 +1,17 @@
 // Swift wrapper around the Rust core's C ABI (core/include/sshush.h).
 
 import CSSHush
+import Darwin
 import Foundation
+
+/// Wipe a temporary Swift `Data` buffer containing key material or shared secrets.
+private func wipe(_ data: inout Data) {
+    data.withUnsafeMutableBytes { buf in
+        if let base = buf.baseAddress, buf.count > 0 {
+            _ = memset_s(base, buf.count, 0, buf.count)
+        }
+    }
+}
 
 struct CoreError: LocalizedError {
     let message: String
@@ -119,7 +129,9 @@ struct KeyInfo: Codable, Identifiable, Hashable {
     }
 
     static func == (a: KeyInfo, b: KeyInfo) -> Bool {
-        a.id == b.id && a.name == b.name && a.policy == b.policy && a.usage == b.usage && a.settings == b.settings
+        a.id == b.id && a.name == b.name && a.policy == b.policy && a.usage == b.usage
+            && a.settings == b.settings && a.hardware == b.hardware && a.exports == b.exports
+            && a.outsideEdit == b.outsideEdit
     }
     func hash(into h: inout Hasher) { h.combine(id) }
 }
@@ -177,6 +189,7 @@ struct SecretRequest: Codable {
     var previousError: String?
     var operation: Operation?
     var destination: Destination?
+    var forwarded: Bool? = nil
     var caller: CallerInfo?
 }
 
@@ -245,8 +258,14 @@ struct CallerInfo: Codable {
     /// The session approvals can apply to; none for callers we couldn't pin down.
     /// Never for requests relayed from a VM or container (matches the core).
     var trustedSessionId: String? { detached || unverified != nil || vm != nil ? nil : sessionId }
-    /// The app identity "whole app" approvals can use (detached callers too).
-    var trustedAppKey: String? { unverified != nil || vm != nil ? nil : appKey }
+    /// The app identity "whole app" approvals can use (cryptographic `dr:…` /
+    /// `sha256:…` identities only, matching the core; never path-based keys).
+    var trustedAppKey: String? {
+        guard unverified == nil, vm == nil, let k = appKey,
+              k.hasPrefix("dr:") || k.hasPrefix("sha256:")
+        else { return nil }
+        return k
+    }
 
     var displayName: String {
         if let vm { return "something inside \(vm)" }
@@ -317,6 +336,9 @@ struct ApprovalRequest: Codable {
     var keyDevice: String?
     var operation: Operation
     var destination: Destination?
+    /// True whenever the connection carries a forwarded `session-bind`, even
+    /// if `destination` is nil.
+    var forwarded: Bool? = nil
     var caller: CallerInfo
 }
 
@@ -489,10 +511,11 @@ private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
             guard let ct, let pt, let outPQ, let outT else { return -1 }
             let reasonText = reason.map { String(cString: $0) } ?? "use your SSH key"
             do {
-                let (pq, t) = try box(ctx).decapsulate(
+                var (pq, t) = try box(ctx).decapsulate(
                     mlKemCiphertext: Data(bytes: ct, count: ctLen),
                     p256Point: Data(bytes: pt, count: ptLen),
                     reason: reasonText)
+                defer { wipe(&pq); wipe(&t) }
                 guard pq.count == 32, t.count == 32 else { return -2 }
                 pq.copyBytes(to: outPQ, count: 32)
                 t.copyBytes(to: outT, count: 32)
@@ -527,8 +550,9 @@ private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
         session_decapsulate: { ctx, ct, ctLen, pt, ptLen, outPQ, outT in
             guard let ct, let pt, let outPQ, let outT else { return -1 }
             do {
-                let (pq, t) = try box(ctx).sessionDecapsulate(
+                var (pq, t) = try box(ctx).sessionDecapsulate(
                     mlKemCiphertext: Data(bytes: ct, count: ctLen), p256Point: Data(bytes: pt, count: ptLen))
+                defer { wipe(&pq); wipe(&t) }
                 guard pq.count == 32, t.count == 32 else { return -2 }
                 pq.copyBytes(to: outPQ, count: 32)
                 t.copyBytes(to: outT, count: 32)
@@ -559,6 +583,10 @@ private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
                   let pin = box(ctx).askSecret(req), !pin.isEmpty
             else { return nil }
             return strdup(pin)  // the core wipes it after reading
+        },
+        destroy_ctx: { ctx in
+            guard let ctx else { return }
+            Unmanaged<PlatformBox>.fromOpaque(ctx).release()
         }
     )
 }
@@ -567,10 +595,12 @@ private func makePlatform(_ boxed: UnsafeMutableRawPointer) -> SshushPlatform {
 
 final class CoreAgent {
     private let handle: OpaquePointer
-    private let boxed: Unmanaged<PlatformBox>
     let socketPath: String
 
     init(dataDir: URL, socketPath: String, devicePublicKey: Data, platform: CorePlatform) throws {
+        // Ownership of `boxed` transfers to Rust (`FfiPlatform::drop` invokes
+        // `destroy_ctx` once the agent and every connection thread have exited,
+        // including on startup failure).
         let boxed = Unmanaged.passRetained(PlatformBox(platform))
         var err: UnsafeMutablePointer<CChar>?
         let h = devicePublicKey.withUnsafeBytes { pk in
@@ -579,17 +609,14 @@ final class CoreAgent {
                            makePlatform(boxed.toOpaque()), &err)
         }
         guard let h else {
-            boxed.release()
             throw CoreError(message: take(err) ?? "the agent didn't start")
         }
         self.handle = h
-        self.boxed = boxed
         self.socketPath = socketPath
     }
 
     deinit {
         sshush_agent_stop(handle)
-        boxed.release()
     }
 
     func lockAll() { sshush_agent_lock_all(handle) }

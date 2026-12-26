@@ -255,13 +255,16 @@ struct KeysPane: View {
                         Label("No keys yet", systemImage: "key.horizontal")
                     } description: {
                         Text("Create a new SSH key, or import one you already use (for example ~/.ssh/id_ed25519). Keys are kept encrypted to this Mac's Secure Enclave and only unlock with Touch ID, or can be made inside the Secure Enclave so they can never leave this Mac.")
+                            .frame(maxWidth: 340)
                     } actions: {
-                        Button("Create a New Key…") { newKey() }
-                            .buttonStyle(.borderedProminent)
-                        Button("Import Existing Key…") { importKey() }
-                        Button("Import from 1Password…") { importFrom1Password() }
-                        Button("Use a Key on a YubiKey…") { addYubiKey() }
-                        Button("Import from Another Mac…") { model.importFromAnotherMac() }
+                        VStack(spacing: 8) {
+                            Button("Create a New Key…") { newKey() }
+                                .buttonStyle(.borderedProminent)
+                            Button("Import Existing Key…") { importKey() }
+                            Button("Import from 1Password…") { importFrom1Password() }
+                            Button("Use a Key on a YubiKey…") { addYubiKey() }
+                            Button("Import from Another Mac…") { model.importFromAnotherMac() }
+                        }
                     }
                 } else {
                     ContentUnavailableView("Select a key", systemImage: "key.horizontal")
@@ -300,20 +303,33 @@ struct KeysPane: View {
     }
 }
 
-/// Services people commonly add, with where to register an SSH key.
+/// Services people commonly add, with where to register an SSH key and where
+/// to verify published SSH host key fingerprints out of band.
 struct KnownService: Identifiable {
     let label: String
     let host: String
     let keysURL: URL
+    let fingerprintsURL: URL?
+    let verifyCommand: String?
     var id: String { host }
 
     static let all: [KnownService] = [
-        .init(label: "GitHub", host: "github.com", keysURL: URL(string: "https://github.com/settings/ssh/new")!),
+        .init(label: "GitHub", host: "github.com",
+              keysURL: URL(string: "https://github.com/settings/ssh/new")!,
+              fingerprintsURL: URL(string: "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints")!,
+              verifyCommand: "curl -s https://api.github.com/meta | jq .ssh_key_fingerprints"),
         .init(label: "Cloudflare GitLab", host: "gitlab.cfdata.org",
-              keysURL: URL(string: "https://gitlab.cfdata.org/-/user_settings/ssh_keys")!),
-        .init(label: "GitLab.com", host: "gitlab.com", keysURL: URL(string: "https://gitlab.com/-/user_settings/ssh_keys")!),
+              keysURL: URL(string: "https://gitlab.cfdata.org/-/user_settings/ssh_keys")!,
+              fingerprintsURL: nil,
+              verifyCommand: nil),
+        .init(label: "GitLab.com", host: "gitlab.com",
+              keysURL: URL(string: "https://gitlab.com/-/user_settings/ssh_keys")!,
+              fingerprintsURL: URL(string: "https://docs.gitlab.com/user/gitlab_com/#ssh-host-keys-fingerprints")!,
+              verifyCommand: nil),
         .init(label: "Bitbucket", host: "bitbucket.org",
-              keysURL: URL(string: "https://bitbucket.org/account/settings/ssh-keys/")!),
+              keysURL: URL(string: "https://bitbucket.org/account/settings/ssh-keys/")!,
+              fingerprintsURL: URL(string: "https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/")!,
+              verifyCommand: nil),
     ]
 
     static func find(_ host: String) -> KnownService? { all.first { $0.host == host.lowercased() } }
@@ -336,13 +352,13 @@ struct KeyDetail: View {
     @ObservedObject var model: AppModel
     let key: KeyInfo
     @ViewState private var name: String = ""
-    @ViewState private var addingHost = false
+    /// Sheet target when adding a server: `""` for "Other Server…", or a
+    /// prefilled known-service hostname so fingerprints are always reviewed.
+    @ViewState private var addHostTarget: AddHostTarget?
     @ViewState private var moving = false
     /// Test results by server name ("git" for the signing test).
     @ViewState private var tests: [String: TestResult] = [:]
     @ViewState private var running: Set<String> = []
-    /// Services being added (host key lookup in progress).
-    @ViewState private var adding: Set<String> = []
 
     var body: some View {
         Form {
@@ -444,20 +460,12 @@ struct KeyDetail: View {
                 }
                 Menu("Add Server") {
                     ForEach(KnownService.all.filter { s in !serverGroups.contains { $0.name == s.host } }) { service in
-                        Button(service.label) { addKnown(service) }
+                        Button(service.label) { addHostTarget = AddHostTarget(initialHost: service.host, service: service) }
                     }
                     Divider()
-                    Button("Other Server…") { addingHost = true }
+                    Button("Other Server…") { addHostTarget = AddHostTarget(initialHost: "", service: nil) }
                 }
                 .fixedSize()
-                .disabled(!adding.isEmpty)
-                if !adding.isEmpty {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("Looking up \(adding.sorted().joined(separator: ", "))'s host keys…")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
             } header: {
                 Text("Servers")
             } footer: {
@@ -489,7 +497,7 @@ struct KeyDetail: View {
             } header: {
                 Text("Git commit signing")
             } footer: {
-                Text("Sets your global git config to sign every commit and tag with this key (previous settings are saved and restored if you stop). Add the public key to GitHub/GitLab as a Signing key so they show “Verified”.")
+                Text("Adds one [include] line to your global git config pointing to ~/.sshush/gitconfig (removing it reverts to your previous git config). Add the public key to GitHub/GitLab as a Signing key so they show “Verified”.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -525,8 +533,8 @@ struct KeyDetail: View {
         .sheet(isPresented: $moving) {
             MoveKeysSheet(model: model, preselected: [key.id])
         }
-        .sheet(isPresented: $addingHost) {
-            AddHostSheet { hosts in
+        .sheet(item: $addHostTarget) { target in
+            AddHostSheet(initialHost: target.initialHost, service: target.service) { hosts in
                 var p = key.policy
                 let names = Set(hosts.map(\.name))
                 p.hosts.removeAll { names.contains($0.name) }   // re-adding refreshes its host keys
@@ -606,26 +614,6 @@ struct KeyDetail: View {
         NSWorkspace.shared.open(service.keysURL)
     }
 
-    /// Pin a known service's host keys and assign it to this key.
-    private func addKnown(_ service: KnownService) {
-        adding.insert(service.host)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = HostKeys.fingerprints(for: service.host)
-            DispatchQueue.main.async {
-                adding.remove(service.host)
-                switch result {
-                case .success(let fps):
-                    var p = key.policy
-                    p.hosts.removeAll { $0.name == service.host }
-                    p.hosts += fps.map { AssignedHost(name: service.host, hostKeyFingerprint: $0) }
-                    model.setPolicy(key, p)
-                case .failure(let e):
-                    Prompts.message(title: "Couldn't add \(service.label)", message: e.localizedDescription)
-                }
-            }
-        }
-    }
-
     private func binding(_ path: WritableKeyPath<KeyPolicy, Bool>) -> Binding<Bool> {
         Binding(
             get: { key.policy[keyPath: path] },
@@ -667,29 +655,101 @@ struct TestResultView: View {
     }
 }
 
-/// Looks up a server's host keys (ssh-keyscan) and pins their fingerprints.
+struct AddHostTarget: Identifiable {
+    let id = UUID()
+    let initialHost: String
+    let service: KnownService?
+}
+
+/// Looks up a server's host keys (ssh-keyscan), cross-checks them against
+/// `~/.ssh/known_hosts`, and shows the fingerprints for confirmation before
+/// pinning.
 struct AddHostSheet: View {
+    var initialHost: String = ""
+    var service: KnownService? = nil
     var onAdd: ([AssignedHost]) -> Void
     @Environment(\.dismiss) private var dismiss
     @ViewState private var hostname = ""
+    @ViewState private var lookedUpHost = ""
     @ViewState private var found: [AssignedHost] = []
+    @ViewState private var knownHostsStatus: KnownHostsMatch? = nil
     @ViewState private var looking = false
     @ViewState private var error: String?
 
+    enum KnownHostsMatch {
+        case matches
+        case mismatch([String])
+        case notPresent
+    }
+
+    private var activeService: KnownService? {
+        service ?? KnownService.find(hostname.trimmingCharacters(in: .whitespaces))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Add a server").font(.headline)
-            Text("SSHush fetches the server's host keys now and pins them. Later sign-ins are only allowed if the server proves it holds one of these keys.")
+            Text(activeService.map { "Add \($0.label)" } ?? "Add a server").font(.headline)
+            Text("SSHush fetches the server's host keys now and pins them. Verify these fingerprints before adding—later sign-ins are only allowed if the server proves it holds one of them.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 TextField("github.com, or host:port", text: $hostname)
                     .onSubmit(lookUp)
+                    .onChange(of: hostname) { _, newValue in
+                        if newValue.trimmingCharacters(in: .whitespaces) != lookedUpHost {
+                            lookedUpHost = ""
+                            looking = false
+                            found = []
+                            knownHostsStatus = nil
+                            error = nil
+                        }
+                    }
                 Button("Look Up", action: lookUp).disabled(hostname.isEmpty || looking)
             }
             if looking { ProgressView().controlSize(.small) }
             if let error { Text(error).foregroundStyle(.red).font(.caption) }
-            ForEach(found) { h in
-                Text(h.hostKeyFingerprint).font(.caption.monospaced())
+            if !found.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(found) { h in
+                        Text(h.hostKeyFingerprint).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6))
+
+                if let status = knownHostsStatus {
+                    switch status {
+                    case .matches:
+                        Label("Matches your ~/.ssh/known_hosts.", systemImage: "checkmark.circle.fill")
+                            .font(.caption).foregroundStyle(.green)
+                    case .mismatch(let existing):
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label("Does not match your ~/.ssh/known_hosts — verify carefully before pinning!",
+                                  systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption.weight(.semibold)).foregroundStyle(.red)
+                            Text("~/.ssh/known_hosts has: \(existing.joined(separator: ", "))")
+                                .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                        }
+                    case .notPresent:
+                        Label("Not in ~/.ssh/known_hosts yet — verify these fingerprints out of band.",
+                              systemImage: "info.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            if let svc = activeService, svc.fingerprintsURL != nil || svc.verifyCommand != nil {
+                VStack(alignment: .leading, spacing: 4) {
+                    if let url = svc.fingerprintsURL {
+                        Link("Compare with \(svc.label)'s published fingerprints ↗", destination: url)
+                            .font(.caption)
+                    }
+                    if let cmd = svc.verifyCommand {
+                        HStack(spacing: 6) {
+                            Text(cmd).font(.caption2.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                            Button("Copy") { copy(cmd) }.controlSize(.mini)
+                        }
+                    }
+                }
             }
             HStack {
                 Spacer()
@@ -700,20 +760,38 @@ struct AddHostSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 500)
+        .onAppear {
+            if !initialHost.isEmpty && hostname.isEmpty {
+                hostname = initialHost
+                lookUp()
+            }
+        }
     }
 
     private func lookUp() {
         let input = hostname.trimmingCharacters(in: .whitespaces)
         guard !input.isEmpty else { return }
-        looking = true; error = nil; found = []
+        lookedUpHost = input
+        looking = true; error = nil; found = []; knownHostsStatus = nil
         DispatchQueue.global().async {
             let result = HostKeys.fingerprints(for: input)
+            let existing = HostKeys.knownHostsFingerprints(for: input)
             DispatchQueue.main.async {
+                guard input == lookedUpHost else { return }
                 looking = false
                 switch result {
-                case .success(let fps): found = fps.map { AssignedHost(name: input, hostKeyFingerprint: $0) }
-                case .failure(let e): error = e.localizedDescription
+                case .success(let fps):
+                    found = fps.map { AssignedHost(name: input, hostKeyFingerprint: $0) }
+                    if existing.isEmpty {
+                        knownHostsStatus = .notPresent
+                    } else if Set(existing).isSubset(of: Set(fps)) {
+                        knownHostsStatus = .matches
+                    } else {
+                        knownHostsStatus = .mismatch(existing)
+                    }
+                case .failure(let e):
+                    error = e.localizedDescription
                 }
             }
         }
@@ -721,17 +799,45 @@ struct AddHostSheet: View {
 }
 
 enum HostKeys {
+    /// Strict taint check matching `core/src/sshconfig.rs::host_pattern`:
+    /// plain hostname (optional `:port` in 1...65535), never leading `-` or `.`,
+    /// never whitespace or metacharacters.
+    static func parseHostPort(_ input: String) -> (host: String, port: String?)? {
+        let trimmed = input.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        let hostPart: String
+        let portPart: String?
+        if let idx = trimmed.lastIndex(of: ":") {
+            let h = String(trimmed[..<idx])
+            let p = String(trimmed[trimmed.index(after: idx)...])
+            guard !h.contains(":"), !p.isEmpty, p.allSatisfy(\.isASCII), p.allSatisfy(\.isNumber),
+                  let n = UInt16(p), n > 0 else { return nil }
+            hostPart = h
+            portPart = p
+        } else {
+            hostPart = trimmed
+            portPart = nil
+        }
+        let host = hostPart.lowercased()
+        guard !host.isEmpty, host.count <= 253,
+              !host.hasPrefix("-"), !host.hasPrefix("."),
+              host.unicodeScalars.allSatisfy({ s in
+                  (s.value >= 0x30 && s.value <= 0x39)
+                      || (s.value >= 0x61 && s.value <= 0x7A)
+                      || s == "." || s == "-" || s == "_"
+              })
+        else { return nil }
+        return (host, portPart)
+    }
+
     /// `SHA256:…` fingerprints of a server's host keys.
     static func fingerprints(for input: String) -> Result<[String], Error> {
-        var host = input, port: String?
-        let parts = input.split(separator: ":")
-        if parts.count == 2 {  // host:port (bare IPv6 isn't supported here)
-            host = String(parts[0])
-            port = String(parts[1])
+        guard let (host, port) = parseHostPort(input) else {
+            return .failure(CoreError(message: "“\(input)” isn't a valid hostname (use e.g. github.com or host:2222)."))
         }
         var args = ["-T", "5"]
         if let port { args += ["-p", port] }
-        args.append(host)
+        args += ["--", host]
         guard let scan = run("/usr/bin/ssh-keyscan", args), !scan.isEmpty else {
             return .failure(CoreError(message: "Couldn't reach \(input) or it sent no host keys."))
         }
@@ -742,6 +848,22 @@ enum HostKeys {
             line.split(separator: " ").first { $0.hasPrefix("SHA256:") }.map(String.init)
         }
         return fps.isEmpty ? .failure(CoreError(message: "No host keys found.")) : .success(Array(NSOrderedSet(array: fps)) as! [String])
+    }
+
+    /// Read-only lookup of existing `SHA256:…` fingerprints for `input` in
+    /// `~/.ssh/known_hosts` (returns empty if none).
+    static func knownHostsFingerprints(for input: String) -> [String] {
+        guard let (host, port) = parseHostPort(input) else { return [] }
+        let knownHosts = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/known_hosts")
+        guard FileManager.default.isReadableFile(atPath: knownHosts.path) else { return [] }
+        let query = (port != nil && port != "22") ? "[\(host)]:\(port!)" : host
+        guard let out = run("/usr/bin/ssh-keygen", ["-F", query, "-l", "-E", "sha256", "-f", knownHosts.path]) else {
+            return []
+        }
+        let fps = out.split(separator: "\n").compactMap { line in
+            line.split(separator: " ").first { $0.hasPrefix("SHA256:") }.map(String.init)
+        }
+        return Array(NSOrderedSet(array: fps)) as! [String]
     }
 
     private static func run(_ path: String, _ args: [String], input: String? = nil) -> String? {
@@ -801,7 +923,7 @@ struct SetupPane: View {
                         Label("Commits and tags are signed with “\(key.name)”", systemImage: "checkmark.seal.fill")
                             .foregroundStyle(.green)
                     } else {
-                        Label("Your git config overrides SSHush's \(model.gitSigning.overridden.joined(separator: ", ")). Remove \(model.gitSigning.overridden.count == 1 ? "it" : "them") from ~/.gitconfig, or move SSHush's [include] below \(model.gitSigning.overridden.count == 1 ? "it" : "them").",
+                        Label("Your git config overrides SSHush's \(model.gitSigning.overridden.joined(separator: ", ")). Remove \(model.gitSigning.overridden.count == 1 ? "it" : "them") from your global git config, or move SSHush's [include] below \(model.gitSigning.overridden.count == 1 ? "it" : "them").",
                               systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     }
@@ -813,7 +935,7 @@ struct SetupPane: View {
             } header: {
                 Text("Git commit signing")
             } footer: {
-                Text("Adds one [include] line to ~/.gitconfig, pointing to a file SSHush keeps for this Mac (\((GitSigning.managedConfig.path as NSString).abbreviatingWithTildeInPath)). The line is safe to keep in dotfiles shared with other Macs.")
+                Text("Adds one [include] line to your global git config, pointing to a file SSHush keeps for this Mac (\((GitSigning.managedConfig.path as NSString).abbreviatingWithTildeInPath)). The line is safe to keep in dotfiles shared with other Macs.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 

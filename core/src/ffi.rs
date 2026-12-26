@@ -79,6 +79,9 @@ pub struct SshushPlatform {
     /// `request_json` is a `SecretRequest`. Returns the PIN (freed with
     /// `free_string`), or NULL if cancelled.
     pub ask_secret: extern "C" fn(ctx: *mut c_void, request_json: *const c_char) -> *mut c_char,
+    /// Optional destructor for `ctx`, invoked when the last `Arc<FfiPlatform>`
+    /// (including all connection threads) drops.
+    pub destroy_ctx: Option<extern "C" fn(ctx: *mut c_void)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -93,6 +96,14 @@ unsafe impl Send for SshushPlatform {}
 unsafe impl Sync for SshushPlatform {}
 
 struct FfiPlatform(SshushPlatform);
+
+impl Drop for FfiPlatform {
+    fn drop(&mut self) {
+        if let Some(destroy) = self.0.destroy_ctx {
+            destroy(self.0.ctx);
+        }
+    }
+}
 
 impl DeviceDecapsulator for FfiPlatform {
     fn decapsulate(&self, ct_pq: &[u8], ct_t: &[u8], reason: &str) -> Result<SharedSecrets, String> {
@@ -182,10 +193,13 @@ impl Platform for FfiPlatform {
             return None;
         }
         let pin = unsafe { CStr::from_ptr(out) }.to_str().ok().map(|s| Zeroizing::new(s.to_string()));
-        // Wipe the platform's copy before handing it back.
+        // Wipe the platform's copy before handing it back (volatile writes
+        // prevent dead-store elimination before `free_string`).
         unsafe {
             let len = libc::strlen(out);
-            std::ptr::write_bytes(out, 0, len);
+            for i in 0..len {
+                std::ptr::write_volatile(out.add(i), 0);
+            }
         }
         (self.0.free_string)(self.0.ctx, out);
         pin.filter(|p| !p.is_empty())
@@ -216,13 +230,19 @@ impl Platform for FfiPlatform {
         (self.0.free_string)(self.0.ctx, out);
         let Some(mut info) = parsed else { return base };
         // The platform adds signing details and may mark the caller
-        // unverified, but can't clear what the kernel told us.
+        // unverified, but can't clear what the kernel told us, and can't
+        // install a non-cryptographic (path-based) app_key.
         info.pid = base.pid;
         info.session_id = base.session_id;
         info.audit_token = base.audit_token;
         info.detached = base.detached;
         if base.unverified.is_some() {
             info.unverified = base.unverified;
+        }
+        if info.unverified.is_some()
+            || !info.app_key.as_deref().is_some_and(|k| k.starts_with("dr:") || k.starts_with("sha256:"))
+        {
+            info.app_key = None;
         }
         info
     }
@@ -310,6 +330,9 @@ pub unsafe extern "C" fn sshush_agent_start(
     platform: SshushPlatform,
     error_out: *mut *mut c_char,
 ) -> *mut SshushAgent {
+    // Take ownership of `platform.ctx` immediately so `destroy_ctx` runs on
+    // every exit path (including validation / startup failures) exactly once.
+    let platform = Arc::new(FfiPlatform(platform));
     let fail = |msg: String| {
         if !error_out.is_null() {
             unsafe { *error_out = to_c(msg) };
@@ -334,7 +357,7 @@ pub unsafe extern "C" fn sshush_agent_start(
     let agent = Arc::new(Agent::new(
         store,
         device,
-        Arc::new(FfiPlatform(platform)),
+        platform,
         AgentConfig { settings_dir: Path::new(sock).parent().map(Path::to_path_buf), ..AgentConfig::default() },
     ));
     match Server::start(agent.clone(), sock) {
@@ -689,7 +712,7 @@ pub unsafe extern "C" fn sshush_agent_export_openssh(
     let (Some(id), Some(pass)) = (unsafe { str_arg(key_id) }, unsafe { str_arg(passphrase) }) else {
         return err("key id and passphrase are required");
     };
-    let name = a.agent.store().meta(id).map(|m| m.name).unwrap_or_default();
+    let name = a.agent.store().info(id).map(|i| i.meta.name).unwrap_or_default();
     let identity = a.agent.device_identity(format!("export your SSH key “{name}”"));
     match a.agent.store().export_openssh(id, &identity, pass) {
         Ok(pem) => ok(pem.as_str()),
@@ -768,6 +791,14 @@ pub unsafe extern "C" fn sshush_agent_delete_key(agent: *const SshushAgent, key_
     }
 }
 
+fn validate_name(name: &str) -> Result<String, &'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err("name must be one line of at most 100 characters");
+    }
+    Ok(name.to_string())
+}
+
 /// Replace a key's policy (assigned hosts etc.) and/or name. `policy_json` is a
 /// `KeyPolicy`; either argument may be NULL to leave it unchanged.
 /// `{"ok": KeyMeta}`
@@ -783,25 +814,36 @@ pub unsafe extern "C" fn sshush_agent_update_key(
 ) -> *mut c_char {
     let Some(a) = (unsafe { agent.as_ref() }) else { return err("no agent") };
     let Some(id) = (unsafe { str_arg(key_id) }) else { return err("key id is required") };
-    let mut meta = match a.agent.store().meta(id) {
-        Ok(m) => m,
+    // Read verified KeyInfo (never raw `<id>.json`) so an unsigned outside edit
+    // can never be silently signed during a partial update (e.g. a rename).
+    let info = match a.agent.store().info(id) {
+        Ok(i) => i,
         Err(e) => return err(e),
     };
+    if info.settings == crate::settings::SettingsState::Changed {
+        return err("this key's settings file was edited outside SSHush; put the file back before changing settings");
+    }
+    let mut name_val = info.meta.name;
+    let mut policy_val = info.meta.policy;
     if let Some(name) = unsafe { str_arg(name) } {
-        let name = name.trim();
-        if name.is_empty() {
-            return err("name can't be empty");
+        match validate_name(name) {
+            Ok(n) => name_val = n,
+            Err(e) => return err(e),
         }
-        meta.name = name.to_string();
     }
     if let Some(json) = unsafe { str_arg(policy_json) } {
         match serde_json::from_str::<KeyPolicy>(json) {
-            Ok(p) => meta.policy = p,
+            Ok(p) => {
+                if let Err(e) = p.validate_hosts() {
+                    return err(e);
+                }
+                policy_val = p;
+            }
             Err(e) => return err(format!("invalid policy: {e}")),
         }
     }
     // Saved only once the key has signed the new settings (settings.rs).
-    let signed = match a.agent.sign_settings(id, &meta.name, &meta.policy) {
+    let signed = match a.agent.sign_settings(id, &name_val, &policy_val) {
         Ok(s) => s,
         Err(e) => return err(e),
     };
@@ -835,7 +877,14 @@ pub unsafe extern "C" fn sshush_agent_approve_settings(agent: *const SshushAgent
     if approved {
         return err("this key's settings are already approved; propose changes in SSHush or in ~/.sshush/settings.json");
     }
-    match a.agent.sign_settings(id, &meta.name, &meta.policy).and_then(|s| a.agent.store().save_settings(id, s).map_err(|e| e.to_string())) {
+    let name = match validate_name(&meta.name) {
+        Ok(n) => n,
+        Err(e) => return err(e),
+    };
+    if let Err(e) = meta.policy.validate_hosts() {
+        return err(e);
+    }
+    match a.agent.sign_settings(id, &name, &meta.policy).and_then(|s| a.agent.store().save_settings(id, s).map_err(|e| e.to_string())) {
         Ok(info) => {
             a.sync_ssh_config();
             ok(info)

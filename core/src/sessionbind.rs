@@ -43,6 +43,9 @@ pub fn parse_and_verify(contents: &[u8]) -> Result<Binding, BindError> {
     let session_id = r.string()?.to_vec();
     let signature_blob = r.string()?;
     let forwarded = r.bool()?;
+    if session_id.is_empty() || !r.is_empty() {
+        return Err(BindError::BadSignature);
+    }
 
     let host_key = PublicKey::from_bytes(host_key_blob)?;
     let signature = Signature::try_from(signature_blob)?;

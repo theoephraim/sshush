@@ -54,8 +54,10 @@ struct State {
     /// Remembered approvals ("this app, any repo, until locked", …).
     approvals: Vec<Approved>,
     next_id: u64,
-    /// Key id → (session public key it's wrapped to, age ciphertext).
-    wrapped: HashMap<String, (DevicePublicKey, Vec<u8>)>,
+    /// Key id → (session public key it's wrapped to, expected key fingerprint,
+    /// age ciphertext). Binding the fingerprint ensures swapping `<id>.pub` can
+    /// never reuse an existing session copy.
+    wrapped: HashMap<String, (DevicePublicKey, String, Vec<u8>)>,
     /// Hardware keys used since the keys last locked: their `per_unlock`
     /// interaction (Touch ID, PIN) is done. The hardware counterpart of
     /// `wrapped`.
@@ -116,6 +118,12 @@ pub struct KeySummary {
     pub policy: KeyPolicy,
 }
 
+/// Maximum number of `session-bind@openssh.com` entries accepted on a single
+/// connection, preventing unbounded memory growth from a malicious peer.
+const MAX_BINDINGS: usize = 16;
+/// Minimum interval between `Event::ReviewSettings` notifications for the same
+/// proposal digest, stopping a rogue script from hijacking UI focus in a loop.
+const REVIEW_NOTIFY_COOLDOWN: Duration = Duration::from_secs(5);
 /// At most this many requests wait for a prompt at once (prompts are shown
 /// one at a time); more are denied straight away.
 const MAX_WAITING_PROMPTS: usize = 8;
@@ -149,6 +157,12 @@ impl PromptGuard {
     /// Reserve a prompt slot, or say why not.
     fn enter(&mut self, key: &str, now: Instant) -> Result<(), String> {
         self.cooling.retain(|_, until| now < *until);
+        self.denials.retain(|_, list| {
+            while list.front().is_some_and(|t| now.duration_since(*t) > DENIAL_WINDOW) {
+                list.pop_front();
+            }
+            !list.is_empty()
+        });
         if self.cooling.contains_key(key) {
             return Err("too many denied requests from this app; not asking again for a minute".into());
         }
@@ -184,6 +198,8 @@ pub struct Agent {
     config: AgentConfig,
     state: Mutex<State>,
     prompts: Mutex<PromptGuard>,
+    /// Rate-limit `settings-review@sshu.sh` UI notifications: `(digest, at)`.
+    last_review_notify: Mutex<Option<(String, Instant)>>,
     /// Bumped by `cancel_device_wait`: waits that started before give up.
     device_wait_generation: std::sync::atomic::AtomicU64,
 }
@@ -199,6 +215,9 @@ pub struct Status {
 struct Approved {
     id: u64,
     key_id: String,
+    /// SHA-256 fingerprint of the key that was approved; prevents a swapped
+    /// `<id>.pub` from inheriting an existing approval.
+    key_fingerprint: String,
     key_name: String,
     who: Who,
     /// The session id or app key it's for.
@@ -218,9 +237,10 @@ impl Approved {
         self.expires.is_none_or(|t| now < t)
     }
 
-    /// Whether this approval covers a request with `key_id` from `caller`.
-    fn covers(&self, key_id: &str, caller: &CallerInfo) -> bool {
-        if self.key_id != key_id {
+    /// Whether this approval covers a request with `(key_id, key_fingerprint)`
+    /// from `caller`.
+    fn covers(&self, key_id: &str, key_fingerprint: &str, caller: &CallerInfo) -> bool {
+        if self.key_id != key_id || self.key_fingerprint != key_fingerprint {
             return false;
         }
         let who = match self.who {
@@ -287,6 +307,7 @@ impl Agent {
             config,
             state: Mutex::new(State::default()),
             prompts: Mutex::new(PromptGuard::default()),
+            last_review_notify: Mutex::new(None),
             device_wait_generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -371,8 +392,22 @@ impl Agent {
             }
         };
         if review && status.proposal.errors.is_empty() && !status.proposal.changes.is_empty() {
-            let caller = self.caller(conn);
-            self.platform.notify(&Event::ReviewSettings { caller });
+            let digest = status.proposal.digest.clone().unwrap_or_default();
+            let now = Instant::now();
+            let should_notify = {
+                let mut last = self.last_review_notify.lock().unwrap();
+                let suppressed = last
+                    .as_ref()
+                    .is_some_and(|(d, at)| *d == digest && now.duration_since(*at) < REVIEW_NOTIFY_COOLDOWN);
+                if !suppressed {
+                    *last = Some((digest, now));
+                }
+                !suppressed
+            };
+            if should_notify {
+                let caller = self.caller(conn);
+                self.platform.notify(&Event::ReviewSettings { caller });
+            }
             status.review_shown = true;
         }
         proto::success_with(&serde_json::to_vec(&status).expect("serialize"))
@@ -451,9 +486,17 @@ impl Agent {
         changed
     }
 
-    /// Remember `grant` for `caller` using key `key_id`. Returns false (and
-    /// remembers nothing) if the caller can't be identified that way.
-    fn remember(&self, grant: Grant, key_id: &str, key_name: &str, caller: &CallerInfo) -> bool {
+    /// Remember `grant` for `caller` using key `(key_id, key_fingerprint)`.
+    /// Returns false (and remembers nothing) if the caller can't be identified
+    /// that way.
+    fn remember(
+        &self,
+        grant: Grant,
+        key_id: &str,
+        key_fingerprint: &str,
+        key_name: &str,
+        caller: &CallerInfo,
+    ) -> bool {
         let who_key = match grant.who {
             Who::Session => caller.trusted_session_id(),
             Who::App => caller.trusted_app_key(),
@@ -472,10 +515,17 @@ impl Agent {
         s.next_id += 1;
         let id = s.next_id;
         // A new answer for the same who/where replaces the old one.
-        s.approvals.retain(|a| !(a.key_id == key_id && a.who == grant.who && a.who_key == who_key && a.repo_key == repo_key));
+        s.approvals.retain(|a| {
+            !(a.key_id == key_id
+                && a.key_fingerprint == key_fingerprint
+                && a.who == grant.who
+                && a.who_key == who_key
+                && a.repo_key == repo_key)
+        });
         s.approvals.push(Approved {
             id,
             key_id: key_id.to_string(),
+            key_fingerprint: key_fingerprint.to_string(),
             key_name: key_name.to_string(),
             who: grant.who,
             who_key,
@@ -514,8 +564,22 @@ impl Agent {
             Request::RequestIdentities => self.identities(conn),
             Request::Sign { key_blob, data, flags } => self.sign(conn, &key_blob, &data, flags),
             Request::Extension { name, contents } if name == sessionbind::EXTENSION_NAME => {
+                // Match OpenSSH PROTOCOL.agent: cap bindings and refuse any new
+                // binding once a non-forwarding auth binding has been set.
+                if conn.bindings.len() >= MAX_BINDINGS || conn.bindings.iter().any(|b| !b.forwarded) {
+                    debug("session-bind rejected: binding limit or already bound for auth");
+                    return proto::failure();
+                }
                 match sessionbind::parse_and_verify(&contents) {
                     Ok(binding) => {
+                        if conn
+                            .bindings
+                            .iter()
+                            .any(|b| b.session_id == binding.session_id && b.host_key_fingerprint != binding.host_key_fingerprint)
+                        {
+                            debug("session-bind rejected: conflicting host key for session id");
+                            return proto::failure();
+                        }
                         debug(&format!("session-bind ok: {} forwarded={}", binding.host_key_fingerprint, binding.forwarded));
                         conn.bindings.push(binding);
                         proto::success()
@@ -544,12 +608,17 @@ impl Agent {
         let Ok(keys) = self.store.list() else {
             return proto::failure();
         };
+        let conn_forwarded = conn.bindings.iter().any(|b| b.forwarded);
         let destination = conn.bindings.last().map(|b| b.host_key_fingerprint.clone());
         let mut answer = vec![];
         // Keys whose YubiKey isn't plugged in go last: other keys get tried
         // first, and signing with one of these asks to plug it in.
         let mut unplugged = vec![];
         for k in &keys {
+            // Never advertise keys that disallow forwarding to a forwarded agent.
+            if conn_forwarded && !k.meta.policy.allow_forwarded {
+                continue;
+            }
             // When we know the server, only offer keys that may be used for it.
             // This also keeps ssh under the server's MaxAuthTries.
             if let Some(fp) = &destination {
@@ -623,6 +692,37 @@ impl Agent {
             return proto::failure();
         }
 
+        let Ok(expected_public) = PublicKey::from_openssh(&key.public_key) else {
+            return proto::failure();
+        };
+        let expected_fingerprint = expected_public.fingerprint(HashAlg::Sha256).to_string();
+        let Some(signed_settings) = key.meta.signed.as_ref() else {
+            let reason =
+                format!("its settings haven't been approved yet; approve them in SSHush (Keys → “{}”)", key.meta.name);
+            debug(&format!("deny: {reason}"));
+            self.platform.notify(&Event::Denied { key_name: Some(key.meta.name.clone()), reason, caller });
+            return proto::failure();
+        };
+
+        // For SSH userauth, the public key inside SSH_MSG_USERAUTH_REQUEST must
+        // match the key requested in SSH_AGENTC_SIGN_REQUEST.
+        if let Operation::Auth { public_key: Some(auth_pk), .. } = &operation {
+            if auth_pk.as_slice() != key_blob {
+                debug("deny: userauth public key doesn't match requested signing key");
+                self.platform.notify(&Event::Denied {
+                    key_name: Some(key.meta.name.clone()),
+                    reason: "login data names a different key than requested".into(),
+                    caller,
+                });
+                return proto::failure();
+            }
+        }
+
+        // Sticky forwarding flag for the entire connection: once any hop was
+        // forwarded, every subsequent request on this socket is forwarded,
+        // regardless of whether `destination` matched a bound session.
+        let conn_forwarded = conn.bindings.iter().any(|b| b.forwarded);
+
         // A login's session id must match a session ssh bound to a verified
         // host key on this connection; that's how we know the destination.
         let destination = match &operation {
@@ -639,7 +739,7 @@ impl Agent {
                         .iter()
                         .find(|h| h.host_key_fingerprint == b.host_key_fingerprint)
                         .map(|h| h.name.clone()),
-                    forwarded: b.forwarded || conn.bindings.iter().any(|x| x.forwarded),
+                    forwarded: b.forwarded || conn_forwarded,
                 }),
             _ => None,
         };
@@ -665,7 +765,10 @@ impl Agent {
             let mut s = self.state.lock().unwrap();
             let now = Instant::now();
             s.approvals.retain(|a| a.live(now));
-            s.approvals.iter().find(|a| a.covers(&key.meta.id, &caller)).map(|a| a.id)
+            s.approvals
+                .iter()
+                .find(|a| a.covers(&key.meta.id, &expected_fingerprint, &caller))
+                .map(|a| a.id)
         };
         let session_approved = covering.is_some();
 
@@ -673,6 +776,7 @@ impl Agent {
             policy: key.meta.policy.clone(),
             operation: operation.clone(),
             destination: destination.as_ref().map(DestinationInput::from),
+            forwarded: conn_forwarded,
             caller: caller.clone(),
             session_approved,
         });
@@ -703,11 +807,12 @@ impl Agent {
                 let answer = self.platform.approve(&ApprovalRequest {
                     key_id: key.meta.id.clone(),
                     key_name: key.meta.name.clone(),
-                    key_fingerprint: key.meta.fingerprint.clone(),
+                    key_fingerprint: expected_fingerprint.clone(),
                     key_hardware: key.meta.hardware.as_ref().map(|h| h.kind),
                     key_device: key.meta.hardware.as_ref().and_then(|h| h.device.clone()),
                     operation: operation.clone(),
                     destination: destination.clone(),
+                    forwarded: conn_forwarded,
                     caller: caller.clone(),
                 });
                 self.prompts.lock().unwrap().leave(&guard_key, answer == Approval::Deny, Instant::now());
@@ -741,7 +846,13 @@ impl Agent {
             describe_for_prompt(&operation, destination.as_ref())
         );
         let signed = match key.meta.backend() {
-            KeyBackend::Software => match self.with_key(&key.meta.id, &reason, |k| k.try_sign(data)) {
+            KeyBackend::Software => match self.with_key(
+                &key.meta.id,
+                &expected_public,
+                Some(signed_settings),
+                &reason,
+                |k| k.try_sign(data),
+            ) {
                 Ok(Ok(sig)) => Ok(sig),
                 _ => Err("couldn't unlock the key".to_string()),
             },
@@ -749,6 +860,7 @@ impl Agent {
                 let request = DeviceRequest {
                     operation: operation.clone(),
                     destination: destination.clone(),
+                    forwarded: conn_forwarded,
                     caller: caller.clone(),
                 };
                 self.sign_hardware(&key, hw, data, flags, &reason, &request)
@@ -772,7 +884,7 @@ impl Agent {
         // Only remember the approval once the key actually unlocked and signed,
         // so a cancelled Touch ID prompt doesn't leave the session approved.
         if let Some(g) = grant {
-            if self.remember(g, &key.meta.id, &key.meta.name, &caller) {
+            if self.remember(g, &key.meta.id, &expected_fingerprint, &key.meta.name, &caller) {
                 self.platform.notify(&Event::ApprovalsChanged);
             }
         } else if let Some(id) = covering {
@@ -802,19 +914,19 @@ impl Agent {
     /// are locked (the app holds one approval around this), PIN and touch
     /// for a YubiKey. Doesn't save; [`Store::save_settings`] does.
     pub fn sign_settings(&self, id: &str, name: &str, policy: &KeyPolicy) -> Result<SignedSettings, String> {
-        let key = self.store.list().map_err(|e| e.to_string())?.into_iter().find(|k| k.meta.id == id)
-            .ok_or_else(|| format!("no key with id {id}"))?;
+        let key = self.store.info(id).map_err(|e| e.to_string())?;
+        let public = PublicKey::from_openssh(&key.public_key).map_err(|e| e.to_string())?;
         let reason = format!("change the settings of your SSH key “{}”", key.meta.name);
         match key.meta.backend() {
             KeyBackend::Software => self
-                .with_key(id, &reason, |k| settings::sign(k, name, policy))
+                .with_key(id, &public, None, &reason, |k| settings::sign(k, name, policy))
                 .map_err(|_| "couldn't unlock the key".to_string())?,
             KeyBackend::Hardware(hw) => {
-                let public = PublicKey::from_openssh(&key.public_key).map_err(|e| e.to_string())?;
                 let data = settings::signed_data(&public, name, policy);
                 let request = DeviceRequest {
                     operation: Operation::Sshsig { namespace: settings::NAMESPACE.into() },
                     destination: None,
+                    forwarded: false,
                     caller: CallerInfo { app_name: Some("SSHush".into()), ..CallerInfo::default() },
                 };
                 let signature = self.sign_hardware(&key, hw, &data, 0, &reason, &request)?;
@@ -861,8 +973,10 @@ impl Agent {
             // Touch ID is reused for it, and doesn't last while the user goes
             // looking for their YubiKey.
             secret = Some(zeroize::Zeroizing::new(
-                self.with_secret(&key.meta.id, reason, |plain| String::from_utf8(plain.to_vec()).ok())
-                    .map_err(|_| "couldn't unlock the key".to_string())?,
+                self.with_secret(&key.meta.id, &key.meta.fingerprint, reason, |plain| {
+                    String::from_utf8(plain.to_vec()).ok()
+                })
+                .map_err(|_| "couldn't unlock the key".to_string())?,
             ));
             unlock = false;
         }
@@ -891,7 +1005,7 @@ impl Agent {
         let result = self.platform.hardware_sign(&request);
         if asked && result.is_ok() {
             if let Some(pin) = &secret {
-                self.keep_session_copy(&key.meta.id, pin.as_bytes());
+                self.keep_session_copy(&key.meta.id, &key.meta.fingerprint, pin.as_bytes());
             }
         }
         drop(secret);
@@ -934,7 +1048,7 @@ impl Agent {
         reason: &str,
         context: &DeviceRequest,
     ) -> Result<zeroize::Zeroizing<String>, String> {
-        if let Some(plain) = self.session_copy(&key.meta.id) {
+        if let Some(plain) = self.session_copy(&key.meta.id, &key.meta.fingerprint) {
             if let Ok(pin) = std::str::from_utf8(&plain) {
                 return Ok(zeroize::Zeroizing::new(pin.to_string()));
             }
@@ -996,11 +1110,32 @@ impl Agent {
         self.state.lock().unwrap().wrapped.remove(id);
     }
 
-    /// Decrypt in hardware, use, drop. See [`State`].
-    fn with_key<T>(&self, id: &str, reason: &str, f: impl FnOnce(&PrivateKey) -> T) -> Result<T, StoreError> {
-        self.with_secret(id, reason, |plain| {
+    /// Decrypt in hardware, verify cryptographic binding to `expected_public`
+    /// (and `signed_settings`, when signing for a client), use, drop. See [`State`].
+    fn with_key<T>(
+        &self,
+        id: &str,
+        expected_public: &PublicKey,
+        signed_settings: Option<&SignedSettings>,
+        reason: &str,
+        f: impl FnOnce(&PrivateKey) -> T,
+    ) -> Result<T, StoreError> {
+        let fp = expected_public.fingerprint(HashAlg::Sha256).to_string();
+        self.with_secret(id, &fp, reason, |plain| {
             let pem = std::str::from_utf8(plain).ok()?;
             let key = PrivateKey::from_openssh(pem).ok()?;
+            // Cryptographically bind `<id>.age` to the public key that was
+            // matched and whose signed settings were evaluated.
+            if key.public_key().key_data() != expected_public.key_data() {
+                debug("deny: decrypted private key does not match public key");
+                return None;
+            }
+            if let Some(signed) = signed_settings {
+                if !settings::verify(key.public_key(), signed) {
+                    debug("deny: signed settings do not verify against decrypted key");
+                    return None;
+                }
+            }
             Some(f(&key)) // key zeroized on drop
         })
     }
@@ -1010,8 +1145,14 @@ impl Agent {
     /// prompt); otherwise the device key (the Touch ID unlock), then keeps a
     /// copy wrapped to the session key. `f` returns None if the plaintext is
     /// unusable.
-    fn with_secret<T>(&self, id: &str, reason: &str, f: impl FnOnce(&[u8]) -> Option<T>) -> Result<T, StoreError> {
-        if let Some(plain) = self.session_copy(id) {
+    fn with_secret<T>(
+        &self,
+        id: &str,
+        fingerprint: &str,
+        reason: &str,
+        f: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Result<T, StoreError> {
+        if let Some(plain) = self.session_copy(id, fingerprint) {
             return match f(&plain) {
                 Some(out) => Ok(out),
                 None => {
@@ -1024,16 +1165,19 @@ impl Agent {
         // Device key: this is the Touch ID unlock.
         let plain = self.store.decrypt(id, &self.device_identity(reason))?;
         let out = f(&plain).ok_or(StoreError::Decrypt)?;
-        self.keep_session_copy(id, &plain);
+        self.keep_session_copy(id, fingerprint, &plain);
         Ok(out)
     }
 
     /// The session-key copy of a key's secret, if there is one (no prompt).
-    fn session_copy(&self, id: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+    fn session_copy(&self, id: &str, fingerprint: &str) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         let spk = self.platform.session_public_key()?;
         let ct = {
             let s = self.state.lock().unwrap();
-            s.wrapped.get(id).filter(|(pk, _)| pk == &spk).map(|(_, ct)| ct.clone())
+            s.wrapped
+                .get(id)
+                .filter(|(pk, fp, _)| pk == &spk && fp == fingerprint)
+                .map(|(_, _, ct)| ct.clone())
         }?;
         let identity = DeviceIdentity {
             public: spk,
@@ -1051,11 +1195,15 @@ impl Agent {
     }
 
     /// Keep `plain` wrapped to the session key until the keys lock.
-    fn keep_session_copy(&self, id: &str, plain: &[u8]) {
+    fn keep_session_copy(&self, id: &str, fingerprint: &str, plain: &[u8]) {
         let Some(spk) = self.platform.session_public_key() else { return };
         match crate::hybrid::encrypt_to_device(&spk, plain) {
             Ok(ct) => {
-                self.state.lock().unwrap().wrapped.insert(id.to_string(), (spk, ct));
+                self.state
+                    .lock()
+                    .unwrap()
+                    .wrapped
+                    .insert(id.to_string(), (spk, fingerprint.to_string(), ct));
             }
             Err(e) => debug(&format!("couldn't wrap to session key: {e}")),
         }
@@ -1577,6 +1725,7 @@ mod tests {
         Approved {
             id: 1,
             key_id: "k".into(),
+            key_fingerprint: "SHA256:fp".into(),
             key_name: "k".into(),
             who,
             who_key: who_key.into(),
@@ -1593,25 +1742,29 @@ mod tests {
     #[test]
     fn app_approval_covers_every_session_of_that_app() {
         let a = approved(Who::App, "dr:claude", None);
-        assert!(a.covers("k", &caller("ai:Claude Code:1", "dr:claude", None)));
-        assert!(a.covers("k", &caller("ai:Claude Code:2", "dr:claude", Some("github.com/x/y"))));
-        assert!(!a.covers("k", &caller("sid:5", "dr:terminal", None)), "other app");
-        assert!(!a.covers("other-key", &caller("ai:Claude Code:1", "dr:claude", None)), "other key");
+        assert!(a.covers("k", "SHA256:fp", &caller("ai:Claude Code:1", "dr:claude", None)));
+        assert!(a.covers("k", "SHA256:fp", &caller("ai:Claude Code:2", "dr:claude", Some("github.com/x/y"))));
+        assert!(!a.covers("k", "SHA256:other", &caller("ai:Claude Code:1", "dr:claude", None)), "swapped pubkey");
+        assert!(!a.covers("k", "SHA256:fp", &caller("sid:5", "dr:terminal", None)), "other app");
+        assert!(!a.covers("other-key", "SHA256:fp", &caller("ai:Claude Code:1", "dr:claude", None)), "other key");
+        // Path-based app_keys are never trusted for whole-app approvals.
+        let path_caller = caller("sid:5", "exe:/usr/bin/ssh", None);
+        assert!(path_caller.trusted_app_key().is_none());
     }
 
     #[test]
     fn session_approval_covers_only_that_session() {
         let a = approved(Who::Session, "ai:Claude Code:1", None);
-        assert!(a.covers("k", &caller("ai:Claude Code:1", "dr:claude", None)));
-        assert!(!a.covers("k", &caller("ai:Claude Code:2", "dr:claude", None)));
+        assert!(a.covers("k", "SHA256:fp", &caller("ai:Claude Code:1", "dr:claude", None)));
+        assert!(!a.covers("k", "SHA256:fp", &caller("ai:Claude Code:2", "dr:claude", None)));
     }
 
     #[test]
     fn repo_approval_covers_only_that_repo() {
         let a = approved(Who::App, "dr:claude", Some("github.com/org/a"));
-        assert!(a.covers("k", &caller("s", "dr:claude", Some("github.com/org/a"))));
-        assert!(!a.covers("k", &caller("s", "dr:claude", Some("github.com/org/b"))));
-        assert!(!a.covers("k", &caller("s", "dr:claude", None)), "no repo isn't any repo");
+        assert!(a.covers("k", "SHA256:fp", &caller("s", "dr:claude", Some("github.com/org/a"))));
+        assert!(!a.covers("k", "SHA256:fp", &caller("s", "dr:claude", Some("github.com/org/b"))));
+        assert!(!a.covers("k", "SHA256:fp", &caller("s", "dr:claude", None)), "no repo isn't any repo");
     }
 
     #[test]
@@ -1622,20 +1775,20 @@ mod tests {
         // Detached (tmux, background jobs): whole-app approvals only.
         let mut detached = caller("sid:9", "dr:tmux", None);
         detached.detached = true;
-        assert!(app.covers("k", &detached));
-        assert!(!session.covers("k", &detached));
+        assert!(app.covers("k", "SHA256:fp", &detached));
+        assert!(!session.covers("k", "SHA256:fp", &detached));
 
         // Relayed from a VM or container: nothing.
         let mut vm = caller("sid:9", "dr:tmux", None);
         vm.vm = Some("Docker Desktop".into());
-        assert!(!app.covers("k", &vm));
-        assert!(!session.covers("k", &vm));
+        assert!(!app.covers("k", "SHA256:fp", &vm));
+        assert!(!session.covers("k", "SHA256:fp", &vm));
 
         // Unverified: nothing.
         let mut unverified = caller("sid:9", "dr:tmux", None);
         unverified.unverified = Some("changed".into());
-        assert!(!app.covers("k", &unverified));
-        assert!(!session.covers("k", &unverified));
+        assert!(!app.covers("k", "SHA256:fp", &unverified));
+        assert!(!session.covers("k", "SHA256:fp", &unverified));
     }
 
     #[test]
@@ -1707,10 +1860,10 @@ mod tests {
 
         let c = caller("ai:Claude Code:1", "dr:claude", Some("github.com/org/a"));
         let grant = |who, this_repo| Grant { who, this_repo, seconds: None };
-        assert!(agent.remember(grant(Who::App, true), "k", "Key", &c));
-        assert!(agent.remember(grant(Who::Session, false), "k", "Key", &c));
+        assert!(agent.remember(grant(Who::App, true), "k", "SHA256:fp", "Key", &c));
+        assert!(agent.remember(grant(Who::Session, false), "k", "SHA256:fp", "Key", &c));
         // Same who/where again replaces rather than duplicates.
-        assert!(agent.remember(grant(Who::App, true), "k", "Key", &c));
+        assert!(agent.remember(grant(Who::App, true), "k", "SHA256:fp", "Key", &c));
         let list = agent.approvals();
         assert_eq!(list.len(), 2);
         assert_eq!(list.iter().find(|a| a.who == Who::App).unwrap().repo.as_deref(), Some("github.com/org/a"));
@@ -1724,11 +1877,102 @@ mod tests {
         assert_eq!(session.repo_key, None);
 
         // Can't remember "this repo" without a repo.
-        assert!(!agent.remember(grant(Who::App, true), "k", "Key", &caller("s", "dr:x", None)));
+        assert!(!agent.remember(grant(Who::App, true), "k", "SHA256:fp", "Key", &caller("s", "dr:x", None)));
 
         assert!(agent.revoke(Some(list[0].id)));
         assert_eq!(agent.approvals().len(), 1);
         assert!(agent.revoke(None));
         assert!(agent.approvals().is_empty());
+    }
+
+    #[test]
+    fn pub_swap_cannot_bypass_signed_settings_or_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let info = store.generate("victim", "").unwrap();
+        let id = info.meta.id.clone();
+        let platform = Arc::new(SoftPlatform::new(
+            SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(),
+            ApproveMode::AllowForSession,
+        ));
+        let agent = Agent::new(store, device.public_key(), platform, AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+
+        // Warm up the session copy & approval with the real key.
+        let real_blob = agent.store().public_key(&id).unwrap().key_data().encode_vec().unwrap();
+        assert_eq!(agent.handle(&mut conn, &sign_request(&real_blob))[0], proto::SSH_AGENT_SIGN_RESPONSE);
+
+        // Attacker swaps `<id>.pub` and `<id>.json` with their own keypair and
+        // a self-signed permissive policy, keeping `<id>.age` (the victim key).
+        let attacker = PrivateKey::random(&mut rand_core::UnwrapErr(getrandom::SysRng), ssh_key::Algorithm::Ed25519).unwrap();
+        let attacker_pub = attacker.public_key();
+        let attacker_blob = attacker_pub.key_data().encode_vec().unwrap();
+        let permissive = KeyPolicy { allow_forwarded: true, allow_git_signing: true, ..KeyPolicy::default() };
+        let forged_signed = settings::sign(&attacker, "victim", &permissive).unwrap();
+        std::fs::write(
+            dir.path().join("keys").join(format!("{id}.pub")),
+            format!("{}\n", attacker_pub.to_openssh().unwrap()),
+        )
+        .unwrap();
+        let mut meta = agent.store().meta(&id).unwrap();
+        meta.policy = permissive;
+        meta.signed = Some(forged_signed);
+        agent.store().save_meta(&meta).unwrap();
+
+        // Must refuse to sign with `<id>.age` because its decrypted key doesn't
+        // match `<id>.pub` or the forged settings signature.
+        assert_eq!(agent.handle(&mut conn, &sign_request(&attacker_blob))[0], proto::SSH_AGENT_FAILURE);
+    }
+
+    #[test]
+    fn forwarded_connection_denies_sshsig_unbound_auth_and_hides_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = SoftwareDevice::generate();
+        let store = Store::open(dir.path(), device.public_key()).unwrap();
+        let info = store.generate("local-only", "").unwrap();
+        let blob = store.public_key(&info.meta.id).unwrap().key_data().encode_vec().unwrap();
+        let platform = Arc::new(SoftPlatform::new(
+            SoftwareDevice::from_bytes(&device.to_bytes()).unwrap(),
+            ApproveMode::AllowForSession,
+        ));
+        let agent = Agent::new(store, device.public_key(), platform, AgentConfig::default());
+        let mut conn = Connection::new(Peer { pid: std::process::id() as i32, audit_token: None });
+
+        // First approve on this connection while not forwarded.
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_SIGN_RESPONSE);
+
+        // Bind a forwarded hop (`is_forwarding = true`).
+        let host = PrivateKey::random(&mut rand_core::UnwrapErr(getrandom::SysRng), ssh_key::Algorithm::Ed25519).unwrap();
+        let sig: Signature = host.try_sign(b"hop1-session").unwrap();
+        let mut bind = Writer::new();
+        bind.u8(proto::SSH_AGENTC_EXTENSION)
+            .string(sessionbind::EXTENSION_NAME.as_bytes())
+            .string(&host.public_key().to_bytes().unwrap())
+            .string(b"hop1-session")
+            .string(&sig.encode_vec().unwrap())
+            .u8(1);
+        assert_eq!(agent.handle(&mut conn, &bind.into_inner())[0], proto::SSH_AGENT_SUCCESS);
+
+        // Non-forwardable key must not be listed on a forwarded connection.
+        let list = agent.handle(&mut conn, &[proto::SSH_AGENTC_REQUEST_IDENTITIES]);
+        assert_eq!(&list[1..5], &0u32.to_be_bytes());
+
+        // SSHSIG (destination = None) must be denied.
+        assert_eq!(agent.handle(&mut conn, &sign_request(&blob))[0], proto::SSH_AGENT_FAILURE);
+
+        // Unbound Auth (destination = None) must be denied even on an unrestricted key.
+        let mut auth = Writer::new();
+        auth.string(b"other-session")
+            .u8(50)
+            .string(b"git")
+            .string(b"ssh-connection")
+            .string(b"publickey")
+            .u8(1)
+            .string(b"ssh-ed25519")
+            .string(&blob);
+        let mut req = Writer::new();
+        req.u8(proto::SSH_AGENTC_SIGN_REQUEST).string(&blob).string(&auth.into_inner()).u32(0);
+        assert_eq!(agent.handle(&mut conn, &req.into_inner())[0], proto::SSH_AGENT_FAILURE);
     }
 }

@@ -5,13 +5,18 @@
 set -eu
 ROOT=${0:A:h:h}
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
-(cd "$ROOT/core" && cargo build -q --bin sshush-dev --bin sshush)
+(cd "$ROOT/core" && cargo build --locked -q --bin sshush-dev --bin sshush)
 BIN="$ROOT/core/target/debug/sshush-dev"
 CLI="$ROOT/core/target/debug/sshush"
 
-T=$(mktemp -d /tmp/kwtest.XXXXXX)
-cleanup() { [[ -n "${AGENT_PID:-}" ]] && kill $AGENT_PID 2>/dev/null; [[ -n "${SSHD_PID:-}" ]] && kill $SSHD_PID 2>/dev/null; rm -rf "$T"; }
-trap cleanup EXIT
+T=$(mktemp -d "${TMPDIR:-/tmp}/sshush-test.XXXXXX")
+cleanup() {
+  [[ -n "${REVIEW_PID:-}" ]] && kill "$REVIEW_PID" 2>/dev/null || true
+  [[ -n "${AGENT_PID:-}" ]] && kill "$AGENT_PID" 2>/dev/null || true
+  [[ -n "${SSHD_PID:-}" ]] && kill "$SSHD_PID" 2>/dev/null || true
+  rm -rf "$T"
+}
+trap cleanup EXIT INT TERM
 pass() { print -P "%F{green}✓%f $1"; }
 fail() { print -P "%F{red}✗%f $1"; exit 1; }
 

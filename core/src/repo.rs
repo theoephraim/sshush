@@ -188,10 +188,20 @@ pub fn parse_remote(url: &str) -> Option<(String, String)> {
     (!host.is_empty() && !path.is_empty()).then_some((host, path))
 }
 
-/// Small text files only; anything odd (huge, binary) is ignored.
+/// Small regular text files only; FIFOs, devices, huge files, and binary data
+/// are rejected without blocking (`O_NONBLOCK` + post-open `is_file()`).
 fn small_file(path: &Path) -> Option<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let mut buf = Vec::new();
-    fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    file.take(64 * 1024).read_to_end(&mut buf).ok()?;
     String::from_utf8(buf).ok()
 }
 

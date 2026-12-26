@@ -55,26 +55,40 @@ enum OnePassword {
             throw Failure(errorDescription: "The 1Password CLI isn't installed.\n\n" + setupHelp)
         }
         // op blocks while the 1Password app asks the user to approve, so keep
-        // it off the main thread.
-        return try await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: path)
-            p.arguments = args
-            let out = Pipe(), err = Pipe()
-            p.standardOutput = out
-            p.standardError = err
-            p.standardInput = FileHandle.nullDevice
-            try p.run()
-            // Outputs are small (a key or a short item list); stderr is a line or two.
-            let stdout = out.fileHandleForReading.readDataToEndOfFile()
-            let stderr = err.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            if p.terminationStatus == 0 { return stdout }
-            let msg = (String(data: stderr, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: #"^\[ERROR\] \S+ \S+ "#, with: "", options: .regularExpression)
-            let hint = msg.contains("signed in") || msg.contains("desktop app") ? "\n\n" + setupHelp : ""
-            throw Failure(errorDescription: (msg.isEmpty ? "op exited with status \(p.terminationStatus)" : msg) + hint)
-        }.value
+        // it off the main thread and off Swift's cooperative thread pool.
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { continuation.resume(returning: try runSync(path: path, args: args)) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
+    private static func runSync(path: String, args: [String]) throws -> Data {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe(), err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        p.standardInput = FileHandle.nullDevice
+        try p.run()
+        // Drain stdout and stderr concurrently to avoid pipe-buffer deadlocks.
+        var stderr = Data()
+        let errDone = DispatchGroup()
+        errDone.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderr = err.fileHandleForReading.readDataToEndOfFile()
+            errDone.leave()
+        }
+        let stdout = out.fileHandleForReading.readDataToEndOfFile()
+        errDone.wait()
+        p.waitUntilExit()
+        if p.terminationStatus == 0 { return stdout }
+        let msg = (String(data: stderr, encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^\[ERROR\] \S+ \S+ "#, with: "", options: .regularExpression)
+        let hint = msg.contains("signed in") || msg.contains("desktop app") ? "\n\n" + setupHelp : ""
+        throw Failure(errorDescription: (msg.isEmpty ? "op exited with status \(p.terminationStatus)" : msg) + hint)
     }
 }

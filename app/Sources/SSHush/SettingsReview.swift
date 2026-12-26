@@ -134,8 +134,9 @@ struct SettingsReviewView: View {
                     Spacer()
                     Button("Reject") { model.rejectProposal() }
                         .keyboardShortcut(.cancelAction)
+                    // No Return shortcut, so a stray Enter can't start Touch ID approval.
                     Button("Approve…") { model.approveProposal(proposal) }
-                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(.borderedProminent)
                 }
             } else if !proposal.errors.isEmpty {
                 Text("The settings file has mistakes, so there's nothing to review yet:")
@@ -186,17 +187,21 @@ enum SettingsReviewPanel {
 
     static var isShown: Bool { panel?.isVisible == true }
 
-    static func show(model: AppModel) {
+    static func show(model: AppModel, activate: Bool = true) {
         if let panel {
-            panel.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+            if activate {
+                panel.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            } else {
+                panel.orderFrontRegardless()
+            }
             return
         }
         let host = NSHostingController(rootView: SettingsReviewView(model: model))
         host.sizingOptions = .preferredContentSize
         let panel = PromptPanel(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 240),
-            styleMask: [.titled, .closable, .fullSizeContentView],
+            styleMask: [.titled, .closable, .fullSizeContentView, .nonactivatingPanel],
             backing: .buffered, defer: false)
         panel.title = "SSHush"
         panel.titlebarAppearsTransparent = true
@@ -209,8 +214,12 @@ enum SettingsReviewPanel {
         panel.contentViewController = host
         panel.center()
         self.panel = panel
-        panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if activate {
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            panel.orderFrontRegardless()
+        }
     }
 
     static func hide() {

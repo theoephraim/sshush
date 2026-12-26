@@ -50,6 +50,12 @@ const SW_INS_NOT_SUPPORTED: u16 = 0x6D00;
 const SW_SECURITY_STATUS: u16 = 0x6982;
 const SW_AUTH_BLOCKED: u16 = 0x6983;
 
+/// Cap response chaining (`61xx` → GET RESPONSE) against misbehaving cards.
+const MAX_RESPONSE_CHUNKS: usize = 64;
+const MAX_RESPONSE_BYTES: usize = 16 * 1024;
+/// Maximum payload length representable with a 2-byte BER-TLV length (`0x82`).
+const MAX_TLV_LEN: usize = 65_000;
+
 /// Slots that can hold a key: the four standard ones and the 20 retired
 /// key-management slots.
 pub const SLOTS: [u8; 24] = [
@@ -267,7 +273,10 @@ impl<T: Transport> Piv<T> {
         let last = chunks.len() - 1;
         let mut answer = (vec![], 0);
         for (i, chunk) in chunks.iter().enumerate() {
-            let mut apdu = vec![if i < last { cla | 0x10 } else { cla }, ins, p1, p2];
+            // Zeroize the APDU buffer on drop so PIN bytes from INS_VERIFY
+            // don't linger in heap memory.
+            let mut apdu = zeroize::Zeroizing::new(Vec::with_capacity(5 + chunk.len()));
+            apdu.extend_from_slice(&[if i < last { cla | 0x10 } else { cla }, ins, p1, p2]);
             if !chunk.is_empty() {
                 apdu.push(chunk.len() as u8);
                 apdu.extend_from_slice(chunk);
@@ -278,7 +287,12 @@ impl<T: Transport> Piv<T> {
             }
         }
         let (mut out, mut sw) = answer;
+        let mut rounds = 0;
         while sw >> 8 == 0x61 {
+            rounds += 1;
+            if rounds > MAX_RESPONSE_CHUNKS || out.len() >= MAX_RESPONSE_BYTES {
+                return Err(PivError::Protocol("response from the YubiKey is too long".into()));
+            }
             let (more, next) = self.t.transmit(&[0x00, INS_GET_RESPONSE, 0x00, 0x00, sw as u8])?;
             out.extend_from_slice(&more);
             sw = next;
@@ -378,14 +392,19 @@ impl<T: Transport> Piv<T> {
         let id = algorithm.id().ok_or(PivError::UnsupportedAlgorithm(slot, algorithm.label()))?;
         let challenge: Vec<u8> = match algorithm {
             PivAlgorithm::EccP256 => Sha256::digest(data).to_vec(),
-            PivAlgorithm::Ed25519 => data.to_vec(),
+            PivAlgorithm::Ed25519 => {
+                if data.len() > MAX_TLV_LEN {
+                    return Err(PivError::Protocol(format!("message too large for PIV Ed25519 signing ({} bytes)", data.len())));
+                }
+                data.to_vec()
+            }
             _ => return Err(PivError::UnsupportedAlgorithm(slot, algorithm.label())),
         };
         let mut inner = vec![0x82, 0x00, 0x81];
-        push_len(&mut inner, challenge.len());
+        push_len(&mut inner, challenge.len())?;
         inner.extend_from_slice(&challenge);
         let mut body = vec![0x7C];
-        push_len(&mut body, inner.len());
+        push_len(&mut body, inner.len())?;
         body.extend_from_slice(&inner);
         let (out, sw) = self.command(0x00, INS_GENERAL_AUTHENTICATE, id, slot, &body)?;
         match sw {
@@ -476,12 +495,14 @@ fn find_p256_spki(der: &[u8]) -> Option<Vec<u8>> {
     der.get(at..at + 65).filter(|p| p[0] == 0x04).map(<[u8]>::to_vec)
 }
 
-fn push_len(out: &mut Vec<u8>, len: usize) {
+fn push_len(out: &mut Vec<u8>, len: usize) -> Result<(), PivError> {
     match len {
         0..=0x7F => out.push(len as u8),
         0x80..=0xFF => out.extend_from_slice(&[0x81, len as u8]),
-        _ => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+        0x100..=0xFFFF => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+        _ => return Err(PivError::Protocol(format!("TLV length {len} exceeds 65535 bytes"))),
     }
+    Ok(())
 }
 
 /// The value of the first TLV with `tag` at the top level of `data`.
@@ -579,21 +600,20 @@ fn context() -> Result<pcsc::Context, PivError> {
 }
 
 /// Run `f` inside one exclusive transaction on the PIV applet of the card
-/// in `reader`. With `reset`, reset the card afterwards (clears a PIN we
-/// verified); otherwise leave it as it is, so just looking doesn't disturb
-/// other PIV tools.
+/// in `reader`. `f` returns `(result, should_reset)`: reset the card afterwards
+/// only when a PIN was verified on *this* card, so scanning other readers
+/// never disturbs unrelated YubiKeys.
 fn with_card<R>(
     ctx: &pcsc::Context,
     reader: &std::ffi::CStr,
-    reset: bool,
-    f: impl FnOnce(&mut Piv<PcscTransport<'_>>) -> Result<R, PivError>,
+    f: impl FnOnce(&mut Piv<PcscTransport<'_>>) -> (Result<R, PivError>, bool),
 ) -> Result<R, PivError> {
     let mut card = ctx
         .connect(reader, pcsc::ShareMode::Shared, pcsc::Protocols::ANY)
         .map_err(|e| PivError::Transport(e.to_string()))?;
     let tx = card.transaction().map_err(|e| PivError::Transport(e.to_string()))?;
     let mut piv = Piv::select(PcscTransport(tx))?;
-    let result = f(&mut piv);
+    let (result, reset) = f(&mut piv);
     let PcscTransport(tx) = piv.into_inner();
     let _ = tx.end(if reset { pcsc::Disposition::ResetCard } else { pcsc::Disposition::LeaveCard });
     result
@@ -633,7 +653,7 @@ pub fn list() -> Result<Vec<CardInfo>, PivError> {
     for reader in readers(&ctx)? {
         let name = reader.to_string_lossy().into_owned();
         // A reader with no card, or a card without PIV: skip it.
-        match with_card(&ctx, &reader, false, |piv| card_info(piv, &name)) {
+        match with_card(&ctx, &reader, |piv| (card_info(piv, &name), false)) {
             Ok(info) => out.push(info),
             Err(e) => debug(&format!("{name}: {e}")),
         }
@@ -642,6 +662,7 @@ pub fn list() -> Result<Vec<CardInfo>, PivError> {
 }
 
 /// Find the reader holding the YubiKey with `serial` and run `f` on it.
+/// Only the matching card is reset when `reset` is true.
 fn on_serial<R>(
     serial: u32,
     reset: bool,
@@ -650,11 +671,12 @@ fn on_serial<R>(
     let ctx = context().map_err(|_| PivError::NotPresent(serial))?;
     let mut f = Some(f);
     for reader in readers(&ctx)? {
-        let found = with_card(&ctx, &reader, reset, |piv| {
-            if piv.serial()? != serial {
-                return Ok(None);
+        let found = with_card(&ctx, &reader, |piv| {
+            match piv.serial() {
+                Ok(s) if s == serial => ((f.take().unwrap())(piv).map(Some), reset),
+                Ok(_) => (Ok(None), false),
+                Err(e) => (Err(e), false),
             }
-            (f.take().unwrap())(piv).map(Some)
         });
         match found {
             Ok(Some(r)) => return Ok(r),
@@ -687,6 +709,16 @@ pub fn check(serial: u32, slot: u8, pin: Option<&str>) -> Result<SlotInfo, PivEr
 
 /// Sign `data` with the key at `handle`, verifying `pin` first if given.
 pub fn sign(handle: &str, pin: Option<&str>, ssh_algorithm: &str, data: &[u8]) -> Result<Vec<u8>, PivError> {
+    sign_with_policy(handle, pin, ssh_algorithm, data, false)
+}
+
+fn sign_with_policy(
+    handle: &str,
+    pin: Option<&str>,
+    ssh_algorithm: &str,
+    data: &[u8],
+    touch_without_pin: bool,
+) -> Result<Vec<u8>, PivError> {
     let (serial, slot) = parse_handle(handle)?;
     let algorithm = match ssh_algorithm {
         "ecdsa-sha2-nistp256" => PivAlgorithm::EccP256,
@@ -697,11 +729,10 @@ pub fn sign(handle: &str, pin: Option<&str>, ssh_algorithm: &str, data: &[u8]) -
         if let Some(pin) = pin {
             piv.verify_pin(pin)?;
         }
-        // Right after a good PIN, "security status not satisfied" can only
-        // mean the touch timed out. (Not a PIN problem: don't let it count
-        // as a refused PIN.)
+        // Right after a good PIN (or on a PIN-less touch slot), "security
+        // status not satisfied" means the touch timed out, not a wrong PIN.
         piv.sign(slot, algorithm, data).map_err(|e| match e {
-            PivError::PinRequired if pin.is_some() => PivError::TouchTimeout,
+            PivError::PinRequired if pin.is_some() || touch_without_pin => PivError::TouchTimeout,
             e => e,
         })
     })
@@ -712,7 +743,9 @@ pub fn sign_request(req: &HardwareSignRequest<'_>) -> Result<Vec<u8>, HardwareEr
     if req.key.sealed && req.secret.is_none() {
         return Err(HardwareError::SecretRejected("no PIN saved for this key".into()));
     }
-    Ok(sign(&req.key.handle, req.secret, &req.algorithm, req.data)?)
+    let touch_without_pin =
+        req.key.interaction.per_signature.contains(&Factor::Touch) && req.key.interaction.per_unlock.is_empty();
+    Ok(sign_with_policy(&req.key.handle, req.secret, &req.algorithm, req.data, touch_without_pin)?)
 }
 
 /// [`crate::platform::Platform::hardware_available`] for PIV keys. Opens
@@ -887,10 +920,10 @@ pub(crate) mod sim {
                     let sig: p256::ecdsa::Signature = self.key.sign_prehash(digest).unwrap();
                     let der = sig.to_der();
                     let mut resp = vec![0x82];
-                    push_len(&mut resp, der.as_bytes().len());
+                    push_len(&mut resp, der.as_bytes().len()).unwrap();
                     resp.extend_from_slice(der.as_bytes());
                     let mut out = vec![0x7C];
-                    push_len(&mut out, resp.len());
+                    push_len(&mut out, resp.len()).unwrap();
                     out.extend_from_slice(&resp);
                     self.answer(out)
                 }

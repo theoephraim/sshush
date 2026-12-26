@@ -85,11 +85,15 @@ pub struct CallerInfo {
 }
 
 impl CallerInfo {
-    /// "Whole app" approvals: any caller we could verify, including detached
-    /// ones (tmux, background jobs), which are identified by their top process.
-    /// Never for requests relayed from a VM or container.
+    /// "Whole app" approvals: only for callers with a verified cryptographic
+    /// code-signing identity (`dr:…` designated requirement / cdhash), never
+    /// path-based strings (`exe:…` / `bundle:…`), unverified callers, or
+    /// requests relayed from a VM or container.
     pub fn trusted_app_key(&self) -> Option<&String> {
-        if self.unverified.is_some() || self.vm.is_some() { None } else { self.app_key.as_ref() }
+        if self.unverified.is_some() || self.vm.is_some() {
+            return None;
+        }
+        self.app_key.as_ref().filter(|k| k.starts_with("dr:") || k.starts_with("sha256:"))
     }
 
     /// Session approvals only for callers we could pin down.
@@ -149,6 +153,10 @@ pub struct ApprovalRequest {
     pub key_device: Option<String>,
     pub operation: Operation,
     pub destination: Option<Destination>,
+    /// True whenever the connection carries a forwarded `session-bind`, even
+    /// when `destination` is None (SSHSIG, Unknown, or unbound Auth).
+    #[serde(default)]
+    pub forwarded: bool,
     pub caller: CallerInfo,
 }
 
@@ -210,6 +218,8 @@ pub struct SecretRequest {
 pub struct DeviceRequest {
     pub operation: Operation,
     pub destination: Option<Destination>,
+    #[serde(default)]
+    pub forwarded: bool,
     pub caller: CallerInfo,
 }
 

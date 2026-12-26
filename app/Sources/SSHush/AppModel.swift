@@ -154,11 +154,13 @@ final class AppModel: ObservableObject {
             try? device.publicKey.write(
                 to: Self.dataDir.appendingPathComponent("device/public.bin"), options: .atomic)
             bridge.model = self
-            agent = try CoreAgent(
+            let coreAgent = try CoreAgent(
                 dataDir: Self.dataDir.appendingPathComponent("store"),
                 socketPath: Self.socketPath,
                 devicePublicKey: device.publicKey,
                 platform: bridge)
+            agent = coreAgent
+            bridge.onSessionExpired = { [weak coreAgent] in coreAgent?.lockAll() }
             deviceRecipient = CoreAgent.recipient(for: device.publicKey)
             startupError = nil
             linkCLI()
@@ -352,17 +354,18 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// `sshush review`: show the changes now.
+    /// `sshush review`: show the changes without stealing keyboard focus from
+    /// whatever the user is typing in.
     fileprivate func reviewRequested(by caller: CallerInfo?) {
         reviewRequestedBy = caller.map(\.displayName)
         refresh()
         // The proposal arrives with the background refresh; show the panel
         // straight away and let it fill in.
-        SettingsReviewPanel.show(model: self)
+        SettingsReviewPanel.show(model: self, activate: false)
     }
 
     func reviewProposal() {
-        SettingsReviewPanel.show(model: self)
+        SettingsReviewPanel.show(model: self, activate: true)
     }
 
     /// The keys sign exactly the changes the user saw. Always Touch ID.
@@ -439,9 +442,16 @@ final class AppModel: ObservableObject {
         guard FileManager.default.isExecutableFile(atPath: cli.path) else { return }
         let bin = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".sshush/bin")
         let link = bin.appendingPathComponent("sshush")
-        if (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == cli.path { return }
         do {
-            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            var st = stat()
+            guard lstat(bin.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+                NSLog("SSHush: refusing to link CLI in \(bin.path): not a private directory owned by you")
+                return
+            }
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: bin.path)
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) == cli.path { return }
             try? FileManager.default.removeItem(at: link)
             try FileManager.default.createSymbolicLink(at: link, withDestinationURL: cli)
         } catch {
@@ -805,8 +815,7 @@ final class AppModel: ObservableObject {
             DispatchQueue.main.async {
                 do {
                     let pem = try outcome.get()
-                    try Data(pem.utf8).write(to: url, options: .atomic)
-                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                    try writePrivateFile(Data(pem.utf8), to: url)
                 } catch {
                     self.showError("Couldn't export the key", error)
                 }
@@ -996,6 +1005,10 @@ func describe(_ op: Operation?, _ dest: Destination?) -> String {
 final class PlatformBridge: CorePlatform {
     var device: DeviceKey?
     weak var model: AppModel?
+    /// Invoked synchronously (outside `sessionLock`) when the 12-hour session
+    /// cap trips, so the core clears remembered approvals before any new
+    /// session key is issued.
+    var onSessionExpired: (() -> Void)?
 
     /// In-memory Secure Enclave session key (see `SessionKey`). Exists from
     /// the first Touch ID unlock until the keys lock, at most `maxSession`.
@@ -1008,10 +1021,6 @@ final class PlatformBridge: CorePlatform {
     /// session (sealed ones unlock through `decapsulate`, like software keys).
     private var hardwareUnlockedAt: Date?
 
-    var isUnlocked: Bool {
-        sessionLock.withLock { (unlocked && liveSession() != nil) || liveHardwareUnlock() }
-    }
-
     func lock() {
         sessionLock.withLock {
             sessionKey = nil  // the Secure Enclave key is gone; wrapped copies are now unreadable
@@ -1020,31 +1029,54 @@ final class PlatformBridge: CorePlatform {
         }
     }
 
-    /// Call with sessionLock held.
-    private func liveHardwareUnlock() -> Bool {
-        guard let t = hardwareUnlockedAt else { return false }
-        if Date().timeIntervalSince(t) < Self.maxSession { return true }
+    /// Call with sessionLock held. Returns true if an unlock existed and just
+    /// expired (caller should lock the core's approvals too).
+    private func liveHardwareUnlock() -> (alive: Bool, expired: Bool) {
+        guard let t = hardwareUnlockedAt else { return (false, false) }
+        if Date().timeIntervalSince(t) < Self.maxSession { return (true, false) }
         hardwareUnlockedAt = nil
-        return false
+        return (false, true)
     }
 
     /// Call with sessionLock held.
-    private func liveSession() -> AnyObject? {
+    private func liveSession() -> (key: AnyObject?, expired: Bool) {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *), let k = sessionKey as? SessionKey {
-            if Date().timeIntervalSince(k.created) < Self.maxSession { return k }
+            if Date().timeIntervalSince(k.created) < Self.maxSession { return (k, false) }
             sessionKey = nil
             unlocked = false
+            return (nil, true)
         }
         #endif
-        return nil
+        return (nil, false)
+    }
+
+    private func handleSessionExpired() {
+        onSessionExpired?()
+        DispatchQueue.main.async { [weak self] in self?.model?.lockSettings() }
+    }
+
+    var isUnlocked: Bool {
+        let (alive, expired): (Bool, Bool) = sessionLock.withLock {
+            let s = liveSession()
+            let h = liveHardwareUnlock()
+            return ((unlocked && s.key != nil) || h.alive, s.expired || h.expired)
+        }
+        if expired { handleSessionExpired() }
+        return alive
     }
 
     func sessionPublicKey() -> Data? {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
+            let (existing, expired): (Data?, Bool) = sessionLock.withLock {
+                let s = liveSession()
+                return ((s.key as? SessionKey)?.publicKey, s.expired)
+            }
+            if let existing { return existing }
+            if expired { handleSessionExpired() }
             return sessionLock.withLock {
-                if let k = liveSession() as? SessionKey { return k.publicKey }
+                if let k = liveSession().key as? SessionKey { return k.publicKey }
                 guard let k = try? SessionKey() else { return nil }
                 sessionKey = k
                 return k.publicKey
@@ -1056,11 +1088,37 @@ final class PlatformBridge: CorePlatform {
 
     func sessionDecapsulate(mlKemCiphertext: Data, p256Point: Data) throws -> (Data, Data) {
         #if compiler(>=6.2)
-        if #available(macOS 26.0, *), let k = sessionLock.withLock({ liveSession() as? SessionKey }) {
-            return try k.decapsulate(mlKemCiphertext: mlKemCiphertext, p256Point: p256Point)
+        if #available(macOS 26.0, *) {
+            let (key, expired): (SessionKey?, Bool) = sessionLock.withLock {
+                let s = liveSession()
+                return (s.key as? SessionKey, s.expired)
+            }
+            if expired { handleSessionExpired() }
+            if let k = key {
+                return try k.decapsulate(mlKemCiphertext: mlKemCiphertext, p256Point: p256Point)
+            }
         }
         #endif
         throw DeviceKeyError.failed("no session key")
+    }
+
+    /// Thread-safe one-shot holder so the 3-second cleanup timer can never
+    /// invalidate an `LAContext` that `decapsulate` / `hardwareSign` has
+    /// already claimed.
+    private final class PendingContext {
+        private let lock = NSLock()
+        private var context: LAContext?
+        init(_ context: LAContext) { self.context = context }
+        func take() -> LAContext? {
+            lock.withLock {
+                let c = context
+                context = nil
+                return c
+            }
+        }
+        func invalidateIfUnused() {
+            take()?.invalidate()
+        }
     }
 
     private static let contextKey = "sshush.authenticatedContext"
@@ -1092,6 +1150,7 @@ final class PlatformBridge: CorePlatform {
     }
 
     func approve(_ request: ApprovalRequest) -> ApprovalAnswer {
+        (Thread.current.threadDictionary.object(forKey: Self.contextKey) as? PendingContext)?.invalidateIfUnused()
         Thread.current.threadDictionary.removeObject(forKey: Self.contextKey)
         // Nobody could see or answer a prompt; don't leave one waiting behind
         // the lock screen.
@@ -1102,12 +1161,14 @@ final class PlatformBridge: CorePlatform {
             if outcome.answer != .deny {
                 // If the key has to be unlocked next (on this same thread), reuse
                 // this touch rather than prompting again.
-                Thread.current.threadDictionary[Self.contextKey] = context
+                let pending = PendingContext(context)
+                Thread.current.threadDictionary[Self.contextKey] = pending
+                // Often it isn't needed (the key is already unlocked). Don't leave
+                // an unused authenticated context open; only invalidate if not claimed.
+                DispatchQueue.global().asyncAfter(deadline: .now() + 3) { pending.invalidateIfUnused() }
+            } else {
+                context.invalidate()
             }
-            // Often it isn't needed (the key is already unlocked). Don't leave
-            // an authenticated context open: it stalls the next prompt's
-            // Touch ID. Unlocking happens right after this, well within 3s.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { context.invalidate() }
         }
         return outcome.answer
     }
@@ -1117,9 +1178,9 @@ final class PlatformBridge: CorePlatform {
     private func takeOrAskContext(reason: String) -> LAContext? {
         let dict = Thread.current.threadDictionary
         if let c = dict[Self.batchContextKey] as? LAContext { return c }
-        if let c = dict[Self.contextKey] as? LAContext {
+        if let pending = dict[Self.contextKey] as? PendingContext {
             dict.removeObject(forKey: Self.contextKey)
-            return c
+            if let c = pending.take() { return c }
         }
         guard Self.userCanAnswer() else { return nil }
         let outcome = ApprovalPrompt.ask(.unlock(reason: reason), needsTouchID: true)
@@ -1140,6 +1201,7 @@ final class PlatformBridge: CorePlatform {
             guard let c = takeOrAskContext(reason: request.reason) else { throw HardwareKeyError.cancelled }
             context = c
         } else {
+            (Thread.current.threadDictionary.object(forKey: Self.contextKey) as? PendingContext)?.invalidateIfUnused()
             Thread.current.threadDictionary.removeObject(forKey: Self.contextKey)
         }
         // One use, nothing long-lived; a `oneTouch` batch invalidates its own.
@@ -1160,6 +1222,7 @@ final class PlatformBridge: CorePlatform {
     func askSecret(_ request: SecretRequest) -> String? {
         // The approval's Touch ID isn't needed for this (nothing is sealed);
         // don't leave it for a later unlock on this thread.
+        (Thread.current.threadDictionary.object(forKey: Self.contextKey) as? PendingContext)?.invalidateIfUnused()
         Thread.current.threadDictionary.removeObject(forKey: Self.contextKey)
         guard Self.userCanAnswer() else { return nil }
         Self.pinPromptQueue.wait()

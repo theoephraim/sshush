@@ -27,7 +27,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Key types',
     cells: {
-      sshush: { level: 'yes', text: 'Ed25519, Secure Enclave P-256, YubiKey PIV (ECDSA and RSA on import)' },
+      sshush: { level: 'yes', text: 'Ed25519, Secure Enclave P-256, YubiKey PIV (P-256 and Ed25519)' },
       secretive: { level: 'partial', text: 'ECDSA P-256 only' },
       native: { level: 'partial', text: 'ECDSA P-256 only' },
       onepassword: { level: 'yes', text: 'Ed25519 and RSA' },
@@ -90,7 +90,7 @@ export const rows: { label: string; cells: Record<ToolId, Cell> }[] = [
   {
     label: 'Recognizes AI coding agents',
     cells: {
-      sshush: { level: 'yes', text: 'Claude Code, Codex and Cursor Agent by name; can ask every time for them' },
+      sshush: { level: 'yes', text: 'Claude Code, Codex, Cursor Agent, Gemini CLI and Aider by name; can ask every time for them' },
       secretive: { level: 'no', text: 'No' },
       native: { level: 'no', text: 'No' },
       onepassword: { level: 'no', text: 'No' },

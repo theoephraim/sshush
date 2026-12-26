@@ -64,9 +64,14 @@ typedef struct {
     bool (*hardware_available)(void *ctx, const char *key_json);
     // Ask for a YubiKey key's PIN (keys set to "ask each session"). request_json:
     // {"key_id","key_name","device","reason","previous_error":string|null,
-    //  "operation","destination","caller"}. Returns the PIN (freed with
-    // free_string; the core wipes it first) or NULL if cancelled.
+    //  "operation","destination","forwarded","caller"}. Returns the PIN (freed
+    // with free_string; the core wipes it first) or NULL if cancelled.
     char *(*ask_secret)(void *ctx, const char *request_json);
+    // Optional destructor for `ctx`. If non-NULL, the core takes ownership of
+    // `ctx` upon calling sshush_agent_start (even on error) and invokes
+    // destroy_ctx(ctx) once the last reference to the platform (including all
+    // connection threads) has been dropped.
+    void (*destroy_ctx)(void *ctx);
 } SshushPlatform;
 
 // device_public_key: ML-KEM-768 encapsulation key (1184 bytes) followed by
